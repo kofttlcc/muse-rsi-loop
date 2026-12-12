@@ -26,6 +26,8 @@ def _format_context(res: dict) -> str:
         lines.append(f"[Muse-RSI 先驗交付提醒 | 任務分類: {res.get('bucket', 'daily_proposal')}]")
         for c in cards:
             lines.append(f"- [{c['id']} | {c['dimension']}] {c['title']} -> {c['rule']}")
+    if res.get("pending_confirmation"):
+        lines.append("[待確認] 偵測到疑似討論／假設性問題，尚未自動記錄為退件；若需針對上一份成品返工，請明確指正。")
     if res.get("streak_strategy"):
         lines.append(str(res["streak_strategy"]))
     return "\n".join(lines)
@@ -44,6 +46,7 @@ def main() -> int:
             turn_id=payload["turn_id"],
             cwd=payload["cwd"],
             prompt=payload["user_prompt"],
+            bucket=payload.get("bucket", ""),
             top_k=3,
         )
         ctx = _format_context(res)

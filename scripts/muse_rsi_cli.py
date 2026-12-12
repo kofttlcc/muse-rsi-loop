@@ -11,7 +11,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, List
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -36,25 +36,60 @@ def _split_csv(val: str) -> List[str]:
     return [x.strip() for x in val.split(",") if x.strip()]
 
 
+def _split_csv_paths(val: str, cwd: str = "") -> List[str]:
+    """Preserve real filenames containing commas before splitting comma-separated lists."""
+    if not val:
+        return []
+    s = val.strip()
+    if not s:
+        return []
+    base = Path(cwd).expanduser() if cwd else Path.cwd()
+    try:
+        if (base / s).exists() or Path(s).exists():
+            return [s]
+    except OSError:
+        pass
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
 def cmd_init(args: argparse.Namespace) -> int:
-    if getattr(args, "persistent_root", ""):
-        os.environ["MUSE_PERSISTENT_ROOT"] = args.persistent_root
     cwd = args.cwd or os.getcwd()
+    pers = (getattr(args, "persistent_root", "") or "").strip()
+    if pers:
+        os.environ["MUSE_PERSISTENT_ROOT"] = pers
+        C.invalidate_probe_cache()
+
     boot = C.ensure_engine_bootstrapped()
     restored = C.restore_from_snapshot_if_needed(cwd)
+
+    cfg = C.load_config()
+    if pers:
+        try:
+            cfg["persistent_root"] = str(Path(pers).expanduser().resolve())
+        except Exception:
+            cfg["persistent_root"] = pers
+    if pers or not C.config_path().exists():
+        C.save_config(cfg)
+
     db = S.ensure_seeded(cwd)
     rules = G.load_rules(cwd)
     with C.file_lock():
         st = R.load_state(cwd)
         if not R.state_path().exists():
             R.save_state(st)
+        if not R.episodes_path().exists():
+            C.atomic_write_text(R.episodes_path(), "", mode=0o600)
+
+    C.sync_skill_stamps()
     snap = C.sync_snapshot(cwd)
     _print_out(
         {
             "ok": True,
             "version": C.VERSION,
+            "schema_version": C.SCHEMA_VERSION,
             "data_dir": str(C.data_dir()),
             "engine_dir": str(C.engine_dir()),
+            "persistent_root": cfg.get("persistent_root", ""),
             "bootstrap": boot,
             "restored_from_snapshot": restored,
             "cards_count": len(db.get("cards") or []),
@@ -67,10 +102,12 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
+    cwd = args.cwd or os.getcwd()
+    eff_sid = C.resolve_session_id(args.session_id, cwd=cwd)
     res = R.run_preflight(
-        session_id=args.session_id,
+        session_id=eff_sid,
         turn_id=args.turn_id,
-        cwd=args.cwd or os.getcwd(),
+        cwd=cwd,
         prompt=args.prompt,
         bucket=args.bucket,
         top_k=args.top_k,
@@ -83,13 +120,16 @@ def cmd_gate(args: argparse.Namespace) -> int:
     cwd = args.cwd or os.getcwd()
     C.ensure_engine_bootstrapped()
     C.restore_from_snapshot_if_needed(cwd)
-    files = _split_csv(args.files)
-    bucket = args.bucket or C.classify_deliverable_bucket(args.reply, files)
+    files = _split_csv_paths(args.files, cwd)
+    exempt_files = _split_csv_paths(args.exempt_files, cwd)
+    norm_b = C.normalize_bucket(args.bucket, allow_empty=True)
+    bucket = norm_b or C.classify_deliverable_bucket(args.reply, files)
     tags = _split_csv(args.topic_tags) or C.extract_topic_tags(args.reply)
     res = G.evaluate_delivery(
         reply=args.reply,
         tool_outputs=args.tool_outputs,
-        files=files,
+        explicit_files=files,
+        exempt_files=exempt_files,
         bucket=bucket,
         topic_tags=tags,
         cwd=cwd,
@@ -99,15 +139,20 @@ def cmd_gate(args: argparse.Namespace) -> int:
 
 
 def cmd_log(args: argparse.Namespace) -> int:
-    files = _split_csv(args.files)
+    cwd = args.cwd or os.getcwd()
+    eff_sid = C.resolve_session_id(args.session_id, cwd=cwd)
+    files = _split_csv_paths(args.files, cwd)
+    exempt_files = _split_csv_paths(args.exempt_files, cwd)
     res = R.run_stop_or_log(
-        session_id=args.session_id,
+        session_id=eff_sid,
         turn_id=args.turn_id,
-        cwd=args.cwd or os.getcwd(),
+        cwd=cwd,
         user_prompt=args.prompt,
         assistant_reply=args.reply,
         tool_outputs=args.tool_outputs,
         explicit_files=files,
+        bucket=args.bucket,
+        exempt_files=exempt_files,
         is_scheduled=args.scheduled,
         is_auto_retrospect=(C.AUTO_RETROSPECT_MARKER in (args.prompt or "")),
         enforce_gate=not args.skip_gate,
@@ -117,15 +162,18 @@ def cmd_log(args: argparse.Namespace) -> int:
 
 
 def cmd_feedback(args: argparse.Namespace) -> int:
+    cwd = args.cwd or os.getcwd()
+    eff_sid = C.resolve_session_id(args.session_id, cwd=cwd)
     res = R.record_explicit_feedback(
-        session_id=args.session_id,
+        session_id=eff_sid,
         signal=args.signal,
         note=args.note,
         card_id=args.card_id,
-        cwd=args.cwd or os.getcwd(),
+        episode_id=args.episode_id,
+        cwd=cwd,
     )
     _print_out(res, as_json=True)
-    return 0
+    return 0 if res.get("ok", True) else 1
 
 
 def cmd_retrospect(args: argparse.Namespace) -> int:
@@ -135,10 +183,16 @@ def cmd_retrospect(args: argparse.Namespace) -> int:
 
 
 def cmd_govern(args: argparse.Namespace) -> int:
+    action = args.govern_action
+    if action == "selftest":
+        res = R.run_selftest()
+        _print_out(res, as_json=True)
+        return 0 if res.get("ok") else 1
+
     cwd = args.cwd or os.getcwd()
     C.ensure_engine_bootstrapped()
     C.restore_from_snapshot_if_needed(cwd)
-    action = args.govern_action
+
     if action == "status":
         cards = S.list_cards(payload_cwd=cwd)
         rules = G.load_rules(cwd)
@@ -147,6 +201,7 @@ def cmd_govern(args: argparse.Namespace) -> int:
             {
                 "ok": True,
                 "version": C.VERSION,
+                "schema_version": C.SCHEMA_VERSION,
                 "data_dir": str(C.data_dir()),
                 "cards_total": len(cards),
                 "by_dimension": {
@@ -191,7 +246,7 @@ def cmd_govern(args: argparse.Namespace) -> int:
         _print_out({"ok": ok, "id": args.id}, as_json=True)
         return 0 if ok else 1
     if action == "add-rule":
-        rule_obj: Dict[str, Any] = {
+        rule_obj = {
             "id": args.id or "",
             "dimension": args.dimension or "FACT",
             "title": args.title,
@@ -208,27 +263,32 @@ def cmd_govern(args: argparse.Namespace) -> int:
             C.sync_snapshot(cwd)
         _print_out(res, as_json=True)
         return 0 if res.get("ok") else 1
-    if action == "audit":
-        cards = S.list_cards(payload_cwd=cwd)
-        rules = G.load_rules(cwd)
-        eps = R.load_episodes(cwd)
-        _print_out(
-            {
-                "ok": True,
-                "healthy": True,
-                "pref_all_non_guardable": all(
-                    c.get("non_guardable") is True for c in cards if c["dimension"] == "PREF"
-                ),
-                "topic_all_scoped": all(
-                    bool(c.get("topic_tags")) and bool(c.get("deliverable_types"))
-                    for c in cards if c["dimension"] == "TOPIC"
-                ),
-                "active_rules": len(rules),
-                "episodes_count": len(eps),
-            },
-            as_json=True,
-        )
+    if action == "add-topic":
+        res = C.register_custom_topic(args.tag, _split_csv(args.keywords))
+        C.sync_snapshot(cwd)
+        _print_out(res, as_json=True)
         return 0
+    if action == "proposals":
+        props = R.list_proposals(cwd=cwd, status=args.status)
+        _print_out({"ok": True, "proposals": props}, as_json=True)
+        return 0
+    if action == "approve-proposal":
+        res = R.approve_proposal(args.id, cwd=cwd)
+        _print_out(res, as_json=True)
+        return 0 if res.get("ok") else 1
+    if action == "reject-proposal":
+        res = R.reject_proposal(args.id, cwd=cwd)
+        _print_out(res, as_json=True)
+        return 0 if res.get("ok") else 1
+    if action == "undo-feedback":
+        eff_sid = C.resolve_session_id(args.session_id, cwd=cwd) if args.session_id else ""
+        res = R.undo_feedback(session_id=eff_sid, episode_id=args.episode_id, cwd=cwd)
+        _print_out(res, as_json=True)
+        return 0 if res.get("ok") else 1
+    if action == "audit":
+        res = R.audit_system(cwd=cwd)
+        _print_out(res, as_json=True)
+        return 0 if res.get("healthy") else 1
     return 1
 
 
@@ -239,7 +299,12 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         _print_out(res, as_json=True)
         return 0
     if args.bundle_action == "import":
-        res = R.import_bundle(args.inp, cwd=cwd)
+        res = R.import_bundle(
+            args.inp,
+            cwd=cwd,
+            mode=args.mode,
+            skip_invalid_rules=args.skip_invalid_rules,
+        )
         _print_out(res, as_json=True)
         return 0 if res.get("ok") else 1
     return 1
@@ -256,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_pre = sub.add_parser("preflight")
-    p_pre.add_argument("--session-id", default="default")
+    p_pre.add_argument("--session-id", default="")
     p_pre.add_argument("--turn-id", default="")
     p_pre.add_argument("--cwd", default="")
     p_pre.add_argument("--prompt", default="")
@@ -268,6 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate = sub.add_parser("gate")
     p_gate.add_argument("--cwd", default="")
     p_gate.add_argument("--files", default="")
+    p_gate.add_argument("--exempt-files", default="")
     p_gate.add_argument("--reply", default="")
     p_gate.add_argument("--tool-outputs", default="")
     p_gate.add_argument("--bucket", default="")
@@ -276,23 +342,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.set_defaults(func=cmd_gate)
 
     p_log = sub.add_parser("log")
-    p_log.add_argument("--session-id", default="default")
+    p_log.add_argument("--session-id", default="")
     p_log.add_argument("--turn-id", default="")
     p_log.add_argument("--cwd", default="")
     p_log.add_argument("--prompt", default="")
     p_log.add_argument("--reply", default="")
     p_log.add_argument("--tool-outputs", default="")
     p_log.add_argument("--files", default="")
+    p_log.add_argument("--bucket", default="")
+    p_log.add_argument("--exempt-files", default="")
     p_log.add_argument("--scheduled", action="store_true")
     p_log.add_argument("--skip-gate", action="store_true")
     p_log.add_argument("--json", action="store_true")
     p_log.set_defaults(func=cmd_log)
 
     p_fb = sub.add_parser("feedback")
-    p_fb.add_argument("--session-id", default="default")
-    p_fb.add_argument("--signal", required=True, choices=["accuracy_pushback", "style_rework", "explicit_satisfaction"])
+    p_fb.add_argument("--session-id", default="")
+    p_fb.add_argument(
+        "--signal",
+        required=True,
+        choices=["accuracy_pushback", "style_rework", "explicit_satisfaction", "undo"],
+    )
     p_fb.add_argument("--note", default="")
     p_fb.add_argument("--card-id", default="")
+    p_fb.add_argument("--episode-id", default="")
     p_fb.add_argument("--cwd", default="")
     p_fb.add_argument("--json", action="store_true")
     p_fb.set_defaults(func=cmd_feedback)
@@ -353,6 +426,42 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rule.add_argument("--json", action="store_true")
     sp_rule.set_defaults(func=cmd_govern)
 
+    sp_topic = gov_sub.add_parser("add-topic")
+    sp_topic.add_argument("--tag", required=True)
+    sp_topic.add_argument("--keywords", required=True)
+    sp_topic.add_argument("--cwd", default="")
+    sp_topic.add_argument("--json", action="store_true")
+    sp_topic.set_defaults(func=cmd_govern)
+
+    sp_props = gov_sub.add_parser("proposals")
+    sp_props.add_argument("--status", default="")
+    sp_props.add_argument("--cwd", default="")
+    sp_props.add_argument("--json", action="store_true")
+    sp_props.set_defaults(func=cmd_govern)
+
+    sp_app = gov_sub.add_parser("approve-proposal")
+    sp_app.add_argument("--id", required=True)
+    sp_app.add_argument("--cwd", default="")
+    sp_app.add_argument("--json", action="store_true")
+    sp_app.set_defaults(func=cmd_govern)
+
+    sp_rej = gov_sub.add_parser("reject-proposal")
+    sp_rej.add_argument("--id", required=True)
+    sp_rej.add_argument("--cwd", default="")
+    sp_rej.add_argument("--json", action="store_true")
+    sp_rej.set_defaults(func=cmd_govern)
+
+    sp_undo = gov_sub.add_parser("undo-feedback")
+    sp_undo.add_argument("--session-id", default="")
+    sp_undo.add_argument("--episode-id", default="")
+    sp_undo.add_argument("--cwd", default="")
+    sp_undo.add_argument("--json", action="store_true")
+    sp_undo.set_defaults(func=cmd_govern)
+
+    sp_self = gov_sub.add_parser("selftest")
+    sp_self.add_argument("--json", action="store_true")
+    sp_self.set_defaults(func=cmd_govern)
+
     p_bun = sub.add_parser("bundle")
     bun_sub = p_bun.add_subparsers(dest="bundle_action", required=True)
     sp_exp = bun_sub.add_parser("export")
@@ -363,6 +472,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_imp = bun_sub.add_parser("import")
     sp_imp.add_argument("--in", dest="inp", required=True)
+    sp_imp.add_argument("--mode", default="merge", choices=["merge", "replace"])
+    sp_imp.add_argument("--skip-invalid-rules", action="store_true")
     sp_imp.add_argument("--cwd", default="")
     sp_imp.add_argument("--json", action="store_true")
     sp_imp.set_defaults(func=cmd_bundle)

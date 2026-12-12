@@ -17,9 +17,22 @@ python3 -B "$CLI" retrospect --cwd "$(pwd)" --json
 
 ## 記憶檢視、治理與遷移指令
 
-- 查看系統健康與經驗卡統計：`python3 -B "$CLI" govern status --json`
-- 新增指定維度經驗卡（`PREF` 偏好／`FACT` 事實／`TOPIC` 專題）：
-  `python3 -B "$CLI" govern add --dimension <PREF|FACT|TOPIC> --title "<標題>" --rule "<規則>" [--topic-tags tag1,tag2] [--deliverable-types presentation,research_report]`
-- 停用過時經驗卡：`python3 -B "$CLI" govern retire --id <card_id>`
-- 匯出脫敏可攜記憶包：`python3 -B "$CLI" bundle export --out "<輸出路徑.json>"`
-- 匯入還原記憶包：`python3 -B "$CLI" bundle import --in "<記憶包路徑.json>"`
+- 查看系統健康、經驗卡統計與雙重自檢：
+  - `python3 -B "$CLI" govern status --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern audit --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern selftest --json`
+- 新增指定維度經驗卡（`PREF` 偏好／`FACT` 事實／`TOPIC` 專題；五大標準交付類型為 `presentation`、`research_report`、`visual_dashboard`、`scheduled_tracking`、`daily_proposal`）：
+  `python3 -B "$CLI" govern add --dimension <PREF|FACT|TOPIC> --title "<標題>" --rule "<規則>" [--topic-tags tag1,tag2] [--deliverable-types presentation,research_report] [--keywords kw1,kw2]`
+- 註冊自訂專題分類與關鍵詞（擴充開工召回字詞庫）：
+  `python3 -B "$CLI" govern add-topic --tag "<專題代號>" --keywords "<詞1,詞2>" --cwd "$(pwd)" --json`
+- 檢視與審批半自動演化提案（護欄草稿、重複卡合併、90 天未用汰換）：
+  - `python3 -B "$CLI" govern proposals --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern approve-proposal --id "<提案ID>" --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern reject-proposal --id "<提案ID>" --cwd "$(pwd)" --json`
+- 停用過時經驗卡或撤銷誤計回饋：
+  - `python3 -B "$CLI" govern retire --id "<card_id>" --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern undo-feedback [--session-id "<會話ID>"] [--episode-id "<回合ID>"] --cwd "$(pwd)" --json`
+- 匯出脫敏可攜記憶包（支援 `.zip` 與 `.json`）：
+  `python3 -B "$CLI" bundle export --out "<輸出路徑.zip|.json>" --cwd "$(pwd)" --json`
+- 匯入還原記憶包（預設 `--mode merge` 安全合併保留本地活躍會話；亦可指定 `--mode replace` 覆蓋還原並自動預留備份）：
+  `python3 -B "$CLI" bundle import --in "<記憶包路徑.zip|.json>" --mode <merge|replace> [--skip-invalid-rules] --cwd "$(pwd)" --json`

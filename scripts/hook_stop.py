@@ -30,6 +30,7 @@ def main() -> int:
             assistant_reply=payload["assistant_reply"],
             tool_outputs=payload["tool_outputs"],
             explicit_files=payload["files"],
+            bucket=payload.get("bucket", ""),
             is_scheduled=payload["is_scheduled"],
             is_auto_retrospect=payload["is_auto_retrospect"],
             stop_hook_active=payload["stop_hook_active"],

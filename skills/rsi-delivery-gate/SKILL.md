@@ -10,19 +10,21 @@ description: 交付研究報告、簡報（PPTX）、文件（DOCX）或試算�
 ```sh
 CLI="../../scripts/muse_rsi_cli.py"
 [ -f "$CLI" ] || CLI="$HOME/.muse-rsi/engine/scripts/muse_rsi_cli.py"
-python3 -B "$CLI" gate --cwd "$(pwd)" --files "<本次新建或修改檔案逗號清單>" --reply "<擬回覆摘要>" --json
+python3 -B "$CLI" gate --cwd "$(pwd)" --files "<本次新建或修改檔案逗號清單>" [--exempt-files "<可豁免檔案清單>"] --bucket "<presentation|research_report|visual_dashboard|scheduled_tracking|daily_proposal>" --reply "<擬回覆摘要>" --json
 ```
 
 若需手動將本輪任務與新產出檔案正式入帳至學習帳本，請執行：
 
 ```sh
-python3 -B "$CLI" log --cwd "$(pwd)" --prompt "<使用者需求>" --reply "<正式回覆摘要>" --files "<檔案清單>" --json
+python3 -B "$CLI" log --cwd "$(pwd)" [--session-id "<會話ID>"] --bucket "<presentation|research_report|visual_dashboard|scheduled_tracking|daily_proposal>" --prompt "<使用者需求>" --reply "<正式回覆摘要>" --files "<檔案清單>" [--exempt-files "<可豁免檔案清單>"] --json
 ```
 
-若使用者明確給予回饋（例如肯定成果或指出數據／排版問題），可執行登錄：
+（`--bucket` 亦相容 `slides`/`report`/`dashboard`/`scheduled_brief`/`document` 等別名；省略 `--session-id` 時會依工作區自動生成穩定會話識別。）
+
+若使用者明確給予回饋（例如肯定成果、指出數據／排版問題，或要求撤銷誤計的最近一筆回饋），可執行登錄或單次撤銷：
 
 ```sh
-python3 -B "$CLI" feedback --signal <accuracy_pushback|style_rework|explicit_satisfaction> --note "<回饋摘要>" --json
+python3 -B "$CLI" feedback --cwd "$(pwd)" [--session-id "<會話ID>"] --signal <accuracy_pushback|style_rework|explicit_satisfaction|undo> --note "<回饋摘要>" [--episode-id "<回合ID>"] --json
 ```
 
 ## 把關紅線

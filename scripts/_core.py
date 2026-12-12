@@ -22,13 +22,16 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+SCHEMA_VERSION = 2
+MAX_ACTIVE_EPISODES = 500
 AUTO_RETROSPECT_MARKER = "[MUSE_AUTO_RETROSPECT_RUN]"
 
 FIVE_BUCKETS = (
@@ -37,6 +40,53 @@ FIVE_BUCKETS = (
     "visual_dashboard",
     "scheduled_tracking",
     "daily_proposal",
+)
+
+BUCKET_ALIASES: Dict[str, str] = {
+    "slides": "presentation",
+    "ppt": "presentation",
+    "pptx": "presentation",
+    "deck": "presentation",
+    "report": "research_report",
+    "research": "research_report",
+    "dashboard": "visual_dashboard",
+    "chart": "visual_dashboard",
+    "scheduled_brief": "scheduled_tracking",
+    "schedule": "scheduled_tracking",
+    "brief": "scheduled_tracking",
+    "document": "daily_proposal",
+    "doc": "daily_proposal",
+    "proposal": "daily_proposal",
+}
+
+
+def normalize_bucket(raw: str, *, allow_empty: bool = True) -> str:
+    """Normalize canonical bucket or known alias; reject unknown non-empty values."""
+    s = (raw or "").strip().lower()
+    if not s:
+        if allow_empty:
+            return ""
+        raise ValueError("Empty bucket")
+    if s in FIVE_BUCKETS:
+        return s
+    if s in BUCKET_ALIASES:
+        return BUCKET_ALIASES[s]
+    raise ValueError(
+        f"Unknown bucket: {raw!r}. Valid: {', '.join(FIVE_BUCKETS)} "
+        f"(aliases: {', '.join(sorted(BUCKET_ALIASES))})"
+    )
+
+
+WHITELIST_RUNTIME_TOP_ITEMS: Tuple[str, ...] = (
+    "scripts",
+    "skills",
+    "agents",
+    "hooks",
+    "templates",
+    ".claude-plugin",
+    "README.md",
+    "LICENSE",
+    "install_on_muse.sh",
 )
 
 DELIVERABLE_EXTENSIONS = frozenset({
@@ -141,27 +191,60 @@ def parse_iso(ts: str) -> Optional[datetime]:
         return None
 
 
-def atomic_write_text(path: Path, content: str, mode: int = 0o600, *, sync: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+def _atomic_write_bytes(
+    path: Path,
+    raw: bytes,
+    mode: int = 0o600,
+    *,
+    sync: bool = False,
+    ensure_parent: bool = True,
+) -> None:
+    parent = path.parent
+    if ensure_parent:
+        parent.mkdir(parents=True, exist_ok=True)
+    tmp = os.path.join(str(parent), f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    closed = False
     try:
         try:
             os.fchmod(fd, mode)
         except OSError:
             pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            if sync:
-                fh.flush()
-                os.fsync(fh.fileno())
+        view = memoryview(raw)
+        written = 0
+        total = len(raw)
+        while written < total:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write")
+            written += n
+        if sync:
+            os.fsync(fd)
+        os.close(fd)
+        closed = True
         os.replace(tmp, path)
     except Exception:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+
+
+def atomic_write_text(
+    path: Path,
+    content: str,
+    mode: int = 0o600,
+    *,
+    sync: bool = False,
+    ensure_parent: bool = True,
+) -> None:
+    _atomic_write_bytes(path, content.encode("utf-8"), mode=mode, sync=sync, ensure_parent=ensure_parent)
 
 
 def atomic_write_json(
@@ -171,21 +254,59 @@ def atomic_write_json(
     *,
     compact: bool = False,
     sync: bool = False,
+    ensure_parent: bool = True,
 ) -> None:
     if compact:
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     else:
         raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    atomic_write_text(path, raw, mode=mode, sync=sync)
+    _atomic_write_bytes(path, raw.encode("utf-8"), mode=mode, sync=sync, ensure_parent=ensure_parent)
+
+
+def load_json_strict(path: Path, default: Any = None) -> Tuple[Any, str]:
+    """Load JSON strictly, returning (data, 'ok'|'missing'|'corrupt')."""
+    try:
+        if not path.exists():
+            return default, "missing"
+    except OSError:
+        return default, "missing"
+    try:
+        raw = path.read_text(encoding="utf-8")
+        return json.loads(raw), "ok"
+    except Exception:
+        return default, "corrupt"
 
 
 def load_json(path: Path, default: Any = None) -> Any:
+    data, status = load_json_strict(path, default)
+    return data if status == "ok" else default
+
+
+def quarantine_corrupt_file(path: Path) -> Optional[Path]:
+    """Move or copy a corrupt file to <name>.corrupt.<epoch> with 0o600 permissions."""
     try:
         if not path.exists():
-            return default
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return default
+            return None
+    except OSError:
+        return None
+    epoch = int(time.time())
+    dest = path.with_name(f"{path.name}.corrupt.{epoch}")
+    counter = 0
+    while dest.exists():
+        counter += 1
+        dest = path.with_name(f"{path.name}.corrupt.{epoch}.{counter}")
+    try:
+        os.replace(path, dest)
+    except OSError:
+        try:
+            shutil.copyfile(path, dest)
+        except OSError:
+            return None
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
+    return dest
 
 
 # ---------------------------------------------------------------------------
@@ -195,19 +316,22 @@ def load_json(path: Path, default: Any = None) -> Any:
 _PROBE_CACHE: Dict[Tuple[str, ...], Path] = {}
 
 
+def invalidate_probe_cache() -> None:
+    _PROBE_CACHE.clear()
+
+
 def _env_cache_sig(*names: str) -> Tuple[str, ...]:
     return tuple(os.environ.get(n, "") for n in names)
 
 
 def _probe_writable_dir(cand: Path) -> bool:
     try:
-        cand.mkdir(parents=True, exist_ok=True)
-        probe = cand / f".probe.{os.getpid()}.{time.monotonic_ns()}"
+        cand_str = str(cand)
+        if not os.path.isdir(cand_str):
+            cand.mkdir(parents=True, exist_ok=True)
+        probe = os.path.join(cand_str, f".probe.{os.getpid()}.{time.monotonic_ns()}")
         fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, b"1")
-        finally:
-            os.close(fd)
+        os.close(fd)
         os.unlink(probe)
         return True
     except Exception:
@@ -553,73 +677,366 @@ def file_lock(
 # Zero-Step <5ms Auto-Bootstrap
 # ---------------------------------------------------------------------------
 
+def compute_tree_manifest(root: Path) -> Dict[str, Any]:
+    """Compute deterministic SHA-256 manifest across runtime whitelist items."""
+    h = hashlib.sha256()
+    file_hashes: Dict[str, str] = {}
+    rel_paths: List[Path] = []
+    for item in WHITELIST_RUNTIME_TOP_ITEMS:
+        p = root / item
+        if os.path.islink(p) or not p.exists():
+            continue
+        if p.is_file():
+            rel_paths.append(Path(item))
+        elif p.is_dir():
+            for r, dirs, files in os.walk(p, followlinks=False):
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d not in ("__pycache__", ".git")
+                    and not os.path.islink(Path(r) / d)
+                )
+                for name in sorted(files):
+                    if name.endswith((".pyc", ".pyo")) or name == ".DS_Store":
+                        continue
+                    fp = Path(r) / name
+                    if os.path.islink(fp):
+                        continue
+                    rel_paths.append(fp.relative_to(root))
+
+    for rel in sorted(rel_paths, key=lambda x: x.as_posix()):
+        rel_posix = rel.as_posix()
+        raw = (root / rel).read_bytes()
+        file_hashes[rel_posix] = hashlib.sha256(raw).hexdigest()
+        h.update(rel_posix.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(raw)
+        h.update(b"\x00")
+
+    return {
+        "manifest_sha256": h.hexdigest(),
+        "file_count": len(file_hashes),
+        "files": file_hashes,
+    }
+
+
+def _compute_dir_sha256(dir_path: Path) -> str:
+    h = hashlib.sha256()
+    if not dir_path.is_dir():
+        return h.hexdigest()
+    rels: List[Path] = []
+    for r, dirs, files in os.walk(dir_path, followlinks=False):
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in ("__pycache__", ".git")
+            and not os.path.islink(Path(r) / d)
+        )
+        for name in sorted(files):
+            if name.endswith((".pyc", ".pyo")) or name in (".DS_Store", ".muse_rsi_skill_stamp.json"):
+                continue
+            fp = Path(r) / name
+            if os.path.islink(fp):
+                continue
+            rels.append(fp.relative_to(dir_path))
+    for rel in sorted(rels, key=lambda x: x.as_posix()):
+        h.update(rel.as_posix().encode("utf-8"))
+        h.update(b"\x00")
+        h.update((dir_path / rel).read_bytes())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _clean_copy_dir(src_dir: Path, dst_dir: Path, *, set_exec_scripts: bool = False) -> None:
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = dst_dir.parent / f".{dst_dir.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for r, dirs, files in os.walk(src_dir, followlinks=False):
+            rel = Path(r).relative_to(src_dir)
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in ("__pycache__", ".git")
+                and not os.path.islink(Path(r) / d)
+            )
+            tdir = tmp_dir / rel
+            tdir.mkdir(parents=True, exist_ok=True)
+            for name in sorted(files):
+                if name.endswith((".pyc", ".pyo")) or name == ".DS_Store":
+                    continue
+                sf = Path(r) / name
+                if os.path.islink(sf):
+                    continue
+                df = tdir / name
+                shutil.copyfile(sf, df, follow_symlinks=False)
+                if set_exec_scripts and name.endswith(".py"):
+                    try:
+                        os.chmod(df, 0o755)
+                    except OSError:
+                        pass
+        if dst_dir.exists() or os.path.islink(dst_dir):
+            if os.path.islink(dst_dir) or dst_dir.is_file():
+                dst_dir.unlink()
+            else:
+                shutil.rmtree(dst_dir)
+        os.replace(tmp_dir, dst_dir)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def sync_skill_stamps(src_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Compute per-skill SHA-256 stamps, write skill_deploy_stamp.json, and sync non-sandbox host targets."""
+    root = (src_root or plugin_source_root()).resolve()
+    skills_src = root / "skills"
+    skill_hashes: Dict[str, str] = {}
+    if skills_src.is_dir():
+        for entry in sorted(skills_src.iterdir()):
+            if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
+                skill_hashes[entry.name] = _compute_dir_sha256(entry)
+
+    sandbox_active = bool(
+        os.environ.get("MUSE_RSI_DATA_DIR", "").strip()
+        or os.environ.get("MUSE_RSI_ENGINE_DIR", "").strip()
+    )
+    deployed_targets: List[str] = []
+    env_home = os.environ.get("HOME", "").strip()
+    if not sandbox_active and env_home:
+        home_path = Path(env_home).expanduser()
+        cand_targets = [home_path / ".config" / "muse" / "skills"]
+        ws_skills = home_path / "workspace" / "skills"
+        if ws_skills.is_dir():
+            cand_targets.append(ws_skills)
+        for tgt_base in cand_targets:
+            try:
+                tgt_base.mkdir(parents=True, exist_ok=True)
+                for sname, shash in skill_hashes.items():
+                    s_src = skills_src / sname
+                    s_dst = tgt_base / sname
+                    _clean_copy_dir(s_src, s_dst)
+                    atomic_write_json(
+                        s_dst / ".muse_rsi_skill_stamp.json",
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "version": VERSION,
+                            "skill": sname,
+                            "sha256": shash,
+                            "updated_at": now_iso(),
+                        },
+                        mode=0o600,
+                        compact=True,
+                    )
+                deployed_targets.append(str(tgt_base))
+            except OSError:
+                continue
+
+    stamp_doc: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "version": VERSION,
+        "source": str(root),
+        "skills": skill_hashes,
+        "targets": deployed_targets,
+        "sandbox_skipped_host_targets": sandbox_active,
+        "updated_at": now_iso(),
+    }
+    atomic_write_json(data_dir() / "skill_deploy_stamp.json", stamp_doc, mode=0o600)
+    return stamp_doc
+
+
+def _collect_runtime_file_stats(root: Path) -> Dict[str, List[int]]:
+    """Collect {rel_posix: [st_mtime_ns, st_size]} via stat-only os.scandir walk (no file reads)."""
+    stats: Dict[str, List[int]] = {}
+    root_str = str(root)
+
+    def _walk_dir(dir_str: str, rel_prefix: str) -> None:
+        try:
+            with os.scandir(dir_str) as it:
+                for entry in it:
+                    name = entry.name
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if name in ("__pycache__", ".git"):
+                            continue
+                        sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                        _walk_dir(entry.path, sub_rel)
+                    elif entry.is_file(follow_symlinks=False):
+                        if name.endswith((".pyc", ".pyo")) or name == ".DS_Store":
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        rel_p = f"{rel_prefix}/{name}" if rel_prefix else name
+                        stats[rel_p] = [int(st.st_mtime_ns), int(st.st_size)]
+        except OSError:
+            return
+
+    for item in WHITELIST_RUNTIME_TOP_ITEMS:
+        p_str = os.path.join(root_str, item)
+        try:
+            st = os.lstat(p_str)
+        except OSError:
+            continue
+        mode = st.st_mode
+        if stat.S_ISLNK(mode):
+            continue
+        if stat.S_ISREG(mode):
+            stats[item] = [int(st.st_mtime_ns), int(st.st_size)]
+        elif stat.S_ISDIR(mode):
+            _walk_dir(p_str, item)
+
+    return stats
+
+
 def ensure_engine_bootstrapped() -> Dict[str, Any]:
-    """Automatically mirror plugin_src/ to <base>/.muse-rsi/engine/ on first call."""
+    """Automatically mirror runtime whitelist items to <base>/.muse-rsi/engine/ on first call or change."""
     src_root = plugin_source_root()
     dst_root = engine_dir()
+    skill_stamp_file = data_dir() / "skill_deploy_stamp.json"
+
     if src_root == dst_root:
+        st_data, st_status = load_json_strict(skill_stamp_file, None)
+        if st_status != "ok" or not isinstance(st_data, dict) or st_data.get("version") != VERSION:
+            sync_skill_stamps(src_root)
         return {"bootstrapped": False, "engine_dir": str(dst_root), "already_in_engine": True}
 
     stamp_path = dst_root / ".engine_stamp.json"
-    cli_src = src_root / "scripts" / "muse_rsi_cli.py"
-    try:
-        src_mtime = cli_src.stat().st_mtime_ns if cli_src.exists() else 0
-    except OSError:
-        src_mtime = 0
+    stamp = load_json(stamp_path, None)
+    src_root_str = str(src_root)
+    dst_root_str = str(dst_root)
+    has_core = (
+        os.path.isfile(os.path.join(dst_root_str, "scripts", "muse_rsi_cli.py"))
+        and os.path.isfile(os.path.join(dst_root_str, "scripts", "_core.py"))
+    )
 
-    stamp = load_json(stamp_path, {})
+    cur_stats: Optional[Dict[str, List[int]]] = None
     if (
         isinstance(stamp, dict)
         and stamp.get("version") == VERSION
-        and stamp.get("source") == str(src_root)
-        and stamp.get("cli_mtime_ns") == src_mtime
-        and (dst_root / "scripts" / "muse_rsi_cli.py").exists()
-        and (dst_root / "scripts" / "_core.py").exists()
+        and stamp.get("source") == src_root_str
+        and isinstance(stamp.get("file_stats"), dict)
+        and isinstance(stamp.get("manifest_sha256"), str)
+        and has_core
+        and os.path.isfile(str(skill_stamp_file))
     ):
-        return {"bootstrapped": False, "engine_dir": str(dst_root), "cached": True}
+        cur_stats = _collect_runtime_file_stats(src_root)
+        if cur_stats == stamp["file_stats"]:
+            return {"bootstrapped": False, "engine_dir": dst_root_str, "cached": True}
 
-    for root, dirs, files in os.walk(src_root, followlinks=False):
-        rel = Path(root).relative_to(src_root)
-        dirs[:] = [
-            d for d in dirs
-            if d not in ("__pycache__", ".git")
-            and not os.path.islink(Path(root) / d)
-            and (not d.startswith(".") or d == ".claude-plugin")
-        ]
-        target_dir = dst_root / rel
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for name in files:
-            if name.endswith((".pyc", ".pyo")) or name == ".DS_Store":
-                continue
-            src_file = Path(root) / name
-            if os.path.islink(src_file):
-                continue
-            dst_file = target_dir / name
-            shutil.copyfile(src_file, dst_file, follow_symlinks=False)
-            if name == "install_on_muse.sh" or (rel == Path("scripts") and name.endswith(".py")):
+    if cur_stats is None:
+        cur_stats = _collect_runtime_file_stats(src_root)
+    manifest = compute_tree_manifest(src_root)
+    current_sha = manifest["manifest_sha256"]
+
+    if (
+        isinstance(stamp, dict)
+        and stamp.get("version") == VERSION
+        and stamp.get("source") == src_root_str
+        and stamp.get("manifest_sha256") == current_sha
+        and has_core
+    ):
+        stamp["file_stats"] = cur_stats
+        atomic_write_json(stamp_path, stamp, mode=0o600, compact=True, sync=False, ensure_parent=False)
+        if not os.path.isfile(str(skill_stamp_file)):
+            sync_skill_stamps(src_root)
+        return {"bootstrapped": False, "engine_dir": dst_root_str, "cached": True}
+
+    for item in WHITELIST_RUNTIME_TOP_ITEMS:
+        src_item = src_root / item
+        dst_item = dst_root / item
+        if os.path.islink(src_item) or not src_item.exists():
+            if dst_item.exists() or os.path.islink(dst_item):
                 try:
-                    os.chmod(dst_file, 0o755)
+                    if os.path.islink(dst_item) or dst_item.is_file():
+                        dst_item.unlink()
+                    else:
+                        shutil.rmtree(dst_item)
+                except OSError:
+                    pass
+            continue
+        if src_item.is_dir():
+            _clean_copy_dir(src_item, dst_item, set_exec_scripts=(item == "scripts"))
+        elif src_item.is_file():
+            dst_item.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_item, dst_item, follow_symlinks=False)
+            if item == "install_on_muse.sh":
+                try:
+                    os.chmod(dst_item, 0o755)
                 except OSError:
                     pass
 
     atomic_write_json(
         stamp_path,
         {
+            "schema_version": SCHEMA_VERSION,
             "version": VERSION,
-            "source": str(src_root),
-            "cli_mtime_ns": src_mtime,
+            "source": src_root_str,
+            "manifest_sha256": current_sha,
+            "file_count": manifest["file_count"],
+            "file_stats": cur_stats,
             "bootstrapped_at": now_iso(),
         },
         mode=0o600,
         compact=True,
         sync=False,
+        ensure_parent=False,
     )
-    return {"bootstrapped": True, "engine_dir": str(dst_root)}
+    sync_skill_stamps(src_root)
+    return {
+        "bootstrapped": True,
+        "engine_dir": dst_root_str,
+        "manifest_sha256": current_sha,
+    }
 
 
 # ---------------------------------------------------------------------------
-# VM-Reset Self-Healing (<3ms Hidden Snapshot)
+# Persistent Root Config & VM-Reset Self-Healing (<3ms Hidden Snapshot)
 # ---------------------------------------------------------------------------
+
+_SKIP_ANCESTOR_ROOTS = frozenset({"/", "/tmp", "/var/tmp"})
+
+
+def config_path() -> Path:
+    return data_dir() / "config.json"
+
+
+def _default_config() -> Dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "version": VERSION,
+        "persistent_root": "",
+        "scan_depth": 4,
+        "extra_excludes": [],
+        "updated_at": now_iso(),
+    }
+
+
+def load_config() -> Dict[str, Any]:
+    data, status = load_json_strict(config_path(), None)
+    if status != "ok" or not isinstance(data, dict):
+        return _default_config()
+    cfg = _default_config()
+    cfg.update(data)
+    cfg["schema_version"] = SCHEMA_VERSION
+    cfg["version"] = VERSION
+    if not isinstance(cfg.get("extra_excludes"), list):
+        cfg["extra_excludes"] = []
+    try:
+        cfg["scan_depth"] = max(1, int(cfg.get("scan_depth") or 4))
+    except (TypeError, ValueError):
+        cfg["scan_depth"] = 4
+    cfg["persistent_root"] = str(cfg.get("persistent_root") or "").strip()
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    out = _default_config()
+    if isinstance(cfg, dict):
+        out.update(cfg)
+    out["schema_version"] = SCHEMA_VERSION
+    out["version"] = VERSION
+    out["updated_at"] = now_iso()
+    atomic_write_json(config_path(), out, mode=0o600)
+    invalidate_probe_cache()
+
 
 def _is_tmp_path(p: Path) -> bool:
     s = os.path.normpath(str(p))
@@ -627,7 +1044,7 @@ def _is_tmp_path(p: Path) -> bool:
 
 
 def resolve_persistent_root(payload_cwd: str = "") -> Path:
-    """Resolve persistent root: (1) MUSE_PERSISTENT_ROOT -> (2) non-/tmp cwd -> (3) data base dir."""
+    """Resolve persistent root: (1) MUSE_PERSISTENT_ROOT -> (2) config.json -> (3) ancestor snapshot -> (4) data base."""
     sig = ("persist", payload_cwd) + _env_cache_sig("MUSE_PERSISTENT_ROOT", "MUSE_RSI_DATA_DIR", "HOME", "TMPDIR")
     cached = _PROBE_CACHE.get(sig)
     if cached is not None and cached.is_dir():
@@ -641,14 +1058,43 @@ def resolve_persistent_root(payload_cwd: str = "") -> Path:
             _PROBE_CACHE[sig] = resolved
             return resolved
 
+    cfg = load_config()
+    cfg_root = str(cfg.get("persistent_root") or "").strip()
+    if cfg_root:
+        cand = Path(cfg_root).expanduser()
+        if _probe_writable_dir(cand):
+            resolved = cand.resolve()
+            _PROBE_CACHE[sig] = resolved
+            return resolved
+
+    walk_seeds: List[Path] = []
     if payload_cwd:
         try:
-            cand = Path(payload_cwd).expanduser().resolve()
-            if not _is_tmp_path(cand) and _probe_writable_dir(cand):
-                _PROBE_CACHE[sig] = cand
-                return cand
+            walk_seeds.append(Path(payload_cwd).expanduser().resolve())
         except Exception:
             pass
+    env_home = os.environ.get("HOME", "").strip()
+    if env_home:
+        try:
+            walk_seeds.append((Path(env_home).expanduser() / "workspace").resolve())
+        except Exception:
+            pass
+
+    seen_anc: Set[str] = set()
+    for seed in walk_seeds:
+        for cand in (seed, *seed.parents):
+            norm = os.path.normpath(str(cand))
+            if norm in _SKIP_ANCESTOR_ROOTS or norm in seen_anc:
+                continue
+            seen_anc.add(norm)
+            snap_cand = cand / ".muse-rsi" / "snapshot.json"
+            try:
+                if snap_cand.is_file() and _probe_writable_dir(cand / ".muse-rsi"):
+                    resolved = cand.resolve()
+                    _PROBE_CACHE[sig] = resolved
+                    return resolved
+            except OSError:
+                continue
 
     resolved = data_dir().parent.resolve()
     _PROBE_CACHE[sig] = resolved
@@ -671,81 +1117,328 @@ def _ensure_hidden_snap_dir(snap_dir: Path, gitignore_path: Path) -> None:
         atomic_write_text(gitignore_path, "*\n", mode=0o600)
 
 
+def _read_jsonl_strict(path: Path) -> Tuple[List[Dict[str, Any]], str]:
+    try:
+        if not path.exists():
+            return [], "missing"
+    except OSError:
+        return [], "missing"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return [], "corrupt"
+    rows: List[Dict[str, Any]] = []
+    non_empty = 0
+    bad = 0
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        non_empty += 1
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                rows.append(obj)
+            else:
+                bad += 1
+        except Exception:
+            bad += 1
+    if non_empty > 0 and len(rows) == 0 and bad > 0:
+        return [], "corrupt"
+    return rows, "ok"
+
+
+def _cap_active_episodes(rows: List[Dict[str, Any]], limit: int = MAX_ACTIVE_EPISODES) -> Tuple[List[Dict[str, Any]], int]:
+    if len(rows) <= limit:
+        return list(rows), 0
+    unsettled_states = {"PENDING_24H", "IN_CHAT_OBSERVATION", "UNVERIFIED_DEADLOCK_BYPASS"}
+    unsettled = [r for r in rows if r.get("state") in unsettled_states]
+    settled = [r for r in rows if r.get("state") not in unsettled_states]
+    slots_for_settled = max(0, limit - len(unsettled))
+    kept_settled = settled[-slots_for_settled:] if slots_for_settled > 0 else []
+    kept_set = {id(r) for r in unsettled} | {id(r) for r in kept_settled}
+    kept = [r for r in rows if id(r) in kept_set]
+    return kept, max(0, len(rows) - len(kept))
+
+
+def _count_archive_lines(path: Path) -> int:
+    try:
+        if not path.is_file():
+            return 0
+        return sum(1 for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+    except OSError:
+        return 0
+
+
 def sync_snapshot(payload_cwd: str = "") -> Dict[str, Any]:
-    """Backup all 4 state artifacts (secret-redacted) into .muse-rsi/snapshot.json."""
+    """Backup state artifacts (secret-redacted) into .muse-rsi/snapshot.json, preserving prior valid copies on corrupt live reads."""
     dd = data_dir()
     snap_dir, gitignore_path, snap_file = snapshot_paths(payload_cwd)
     _ensure_hidden_snap_dir(snap_dir, gitignore_path)
 
-    exp_db = load_json(dd / "experience_db.json", None)
-    rules = load_json(dd / "check_rules.json", None)
-    retro_state = load_json(dd / "retrospect_state.json", None)
+    prev_snap, prev_status = load_json_strict(snap_file, None)
+    prev_arts = (
+        prev_snap.get("artifacts")
+        if prev_status == "ok" and isinstance(prev_snap, dict) and isinstance(prev_snap.get("artifacts"), dict)
+        else {}
+    )
+
+    exp_db, exp_st = load_json_strict(dd / "experience_db.json", None)
+    if (exp_st != "ok" or not isinstance(exp_db, dict)) and prev_arts.get("experience_db") is not None:
+        exp_db = prev_arts["experience_db"]
+
+    rules, rules_st = load_json_strict(dd / "check_rules.json", None)
+    if (rules_st != "ok" or rules is None) and prev_arts.get("check_rules") is not None:
+        rules = prev_arts["check_rules"]
+
+    retro_state, retro_st = load_json_strict(dd / "retrospect_state.json", None)
+    if (retro_st != "ok" or not isinstance(retro_state, dict)) and prev_arts.get("retrospect_state") is not None:
+        retro_state = prev_arts["retrospect_state"]
+
+    ep_rows, ep_st = _read_jsonl_strict(dd / "episodes.jsonl")
+    overflow_count = 0
+    if ep_st == "corrupt" and isinstance(prev_arts.get("episodes"), list):
+        ep_rows = prev_arts["episodes"]
+    elif ep_st == "missing" and isinstance(prev_arts.get("episodes"), list) and prev_arts["episodes"]:
+        ep_rows = prev_arts["episodes"]
+    else:
+        ep_rows, overflow_count = _cap_active_episodes(ep_rows, MAX_ACTIVE_EPISODES)
+
+    archived_count = _count_archive_lines(dd / "episodes.archive.jsonl") + overflow_count
+
+    custom_topics, ct_st = load_json_strict(dd / "custom_topics.json", None)
+    if (ct_st != "ok" or custom_topics is None) and prev_arts.get("custom_topics") is not None:
+        custom_topics = prev_arts["custom_topics"]
+
+    pending_proposals, pp_st = load_json_strict(dd / "pending_proposals.json", None)
+    if (pp_st != "ok" or pending_proposals is None) and prev_arts.get("pending_proposals") is not None:
+        pending_proposals = prev_arts["pending_proposals"]
+
+    cfg_data, cfg_st = load_json_strict(dd / "config.json", None)
+    if (cfg_st != "ok" or not isinstance(cfg_data, dict)) and prev_arts.get("config") is not None:
+        cfg_data = prev_arts["config"]
 
     project_priors: Dict[str, Any] = {}
+    prev_proj = prev_arts.get("project_priors") if isinstance(prev_arts.get("project_priors"), dict) else {}
     proj_dir = dd / "projects"
     if proj_dir.is_dir():
         for p in sorted(proj_dir.iterdir()):
             if p.is_dir():
                 pf = p / "priors.json"
                 if pf.exists():
-                    loaded = load_json(pf, None)
-                    if loaded is not None:
+                    loaded, pst = load_json_strict(pf, None)
+                    if pst == "ok" and loaded is not None:
                         project_priors[p.name] = loaded
+                    elif p.name in prev_proj:
+                        project_priors[p.name] = prev_proj[p.name]
+    for k, v in prev_proj.items():
+        if k not in project_priors and v is not None:
+            project_priors[k] = v
 
     payload = {
+        "schema_version": SCHEMA_VERSION,
         "version": VERSION,
         "updated_at": now_iso(),
+        "episodes_archived_count": archived_count,
         "artifacts": redact_json_leaves({
             "experience_db": exp_db,
             "check_rules": rules,
             "retrospect_state": retro_state,
             "project_priors": project_priors,
+            "episodes": ep_rows,
+            "custom_topics": custom_topics,
+            "pending_proposals": pending_proposals,
+            "config": cfg_data,
         }),
     }
     atomic_write_json(snap_file, payload, mode=0o600, sync=True)
     return {
         "snapshot_path": str(snap_file),
         "project_count": len(project_priors),
+        "episodes_count": len(ep_rows),
+        "episodes_archived_count": archived_count,
     }
 
 
-def restore_from_snapshot_if_needed(payload_cwd: str = "") -> bool:
-    """Restore all 4 artifacts from .muse-rsi/snapshot.json if experience_db.json is missing."""
+def _record_recovery_warning_in_state(dd: Path, warning: str) -> None:
+    state_file = dd / "retrospect_state.json"
+    st, status = load_json_strict(state_file, None)
+    if status != "ok" or not isinstance(st, dict) or not isinstance(st.get("sessions"), dict):
+        st = {
+            "schema_version": SCHEMA_VERSION,
+            "version": VERSION,
+            "updated_at": now_iso(),
+            "last_retrospect_at": "",
+            "last_retrospect_auto": False,
+            "last_recovery_warning": warning,
+            "sessions": {},
+        }
+    else:
+        st["last_recovery_warning"] = warning
+        st["updated_at"] = now_iso()
+    atomic_write_json(state_file, st, mode=0o600, compact=True, sync=False)
+
+
+def restore_from_snapshot_if_needed(
+    payload_cwd: str = "",
+    *,
+    force_artifacts: Optional[Set[str]] = None,
+) -> bool:
+    """Restore state artifacts from .muse-rsi/snapshot.json if missing or corrupt (<3ms fast-path when core 3 exist)."""
     dd = data_dir()
-    exp_path = dd / "experience_db.json"
-    if exp_path.exists():
-        return False
+    dd_str = str(dd)
+    exp_str = os.path.join(dd_str, "experience_db.json")
+    rules_str = os.path.join(dd_str, "check_rules.json")
+    state_str = os.path.join(dd_str, "retrospect_state.json")
 
-    _, _, snap_file = snapshot_paths(payload_cwd)
-    if not snap_file.exists():
-        return False
-
-    snap = load_json(snap_file, None)
-    if not isinstance(snap, dict):
-        return False
-    arts = snap.get("artifacts")
-    if not isinstance(arts, dict):
-        return False
-
-    restored_any = False
-    with file_lock(dd / ".state.lock"):
-        if exp_path.exists():
+    if force_artifacts is None:
+        if os.path.exists(exp_str) and os.path.exists(rules_str) and os.path.exists(state_str):
             return False
-        if arts.get("experience_db") is not None:
-            atomic_write_json(exp_path, arts["experience_db"], mode=0o600, compact=True, sync=False)
-            restored_any = True
-        if arts.get("check_rules") is not None:
-            atomic_write_json(dd / "check_rules.json", arts["check_rules"], mode=0o600, compact=True, sync=False)
-            restored_any = True
-        if arts.get("retrospect_state") is not None:
-            atomic_write_json(dd / "retrospect_state.json", arts["retrospect_state"], mode=0o600, compact=True, sync=False)
-            restored_any = True
-        proj_priors = arts.get("project_priors")
-        if isinstance(proj_priors, dict):
-            for slug, pdata in proj_priors.items():
-                safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(slug)).strip("._") or "default"
-                atomic_write_json(dd / "projects" / safe_slug / "priors.json", pdata, mode=0o600, compact=True, sync=False)
+
+    exp_path = Path(exp_str)
+    rules_path = Path(rules_str)
+    state_path = Path(state_str)
+    forced = set(force_artifacts or ())
+    _, _, snap_file = snapshot_paths(payload_cwd)
+
+    if not os.path.exists(str(snap_file)):
+        if forced:
+            art_paths = {
+                "experience_db": exp_path,
+                "check_rules": rules_path,
+                "retrospect_state": state_path,
+                "episodes": dd / "episodes.jsonl",
+                "custom_topics": dd / "custom_topics.json",
+                "pending_proposals": dd / "pending_proposals.json",
+                "config": dd / "config.json",
+            }
+            corrupt_names: List[str] = []
+            with file_lock(dd / ".state.lock"):
+                for key in sorted(forced):
+                    tp = art_paths.get(key)
+                    if tp is not None and tp.exists():
+                        if quarantine_corrupt_file(tp) is not None:
+                            corrupt_names.append(tp.name)
+                if corrupt_names:
+                    _record_recovery_warning_in_state(
+                        dd,
+                        f"Quarantined corrupt file(s) without snapshot ({', '.join(corrupt_names)}); falling back to seed/default.",
+                    )
+        return False
+
+    snap, snap_status = load_json_strict(snap_file, None)
+    if snap_status != "ok" or not isinstance(snap, dict) or not isinstance(snap.get("artifacts"), dict):
+        corrupt_names = []
+        with file_lock(dd / ".state.lock"):
+            if quarantine_corrupt_file(snap_file) is not None:
+                corrupt_names.append(snap_file.name)
+            art_paths = {
+                "experience_db": exp_path,
+                "check_rules": rules_path,
+                "retrospect_state": state_path,
+                "episodes": dd / "episodes.jsonl",
+                "custom_topics": dd / "custom_topics.json",
+                "pending_proposals": dd / "pending_proposals.json",
+                "config": dd / "config.json",
+            }
+            for key in sorted(forced):
+                tp = art_paths.get(key)
+                if tp is not None and tp.exists():
+                    if quarantine_corrupt_file(tp) is not None:
+                        corrupt_names.append(tp.name)
+            if corrupt_names:
+                _record_recovery_warning_in_state(
+                    dd,
+                    f"Corrupt snapshot/state quarantined ({', '.join(corrupt_names)}); fallback to seed.",
+                )
+        return False
+
+    arts = snap["artifacts"]
+    restored_any = False
+    had_corrupt = False
+    corrupt_names = []
+    config_restored = False
+
+    with file_lock(dd / ".state.lock"):
+        if force_artifacts is None and os.path.exists(exp_str) and os.path.exists(rules_str) and os.path.exists(state_str):
+            return False
+
+        json_targets = (
+            ("experience_db", exp_path, exp_str),
+            ("check_rules", rules_path, rules_str),
+            ("retrospect_state", state_path, state_str),
+            ("custom_topics", dd / "custom_topics.json", os.path.join(dd_str, "custom_topics.json")),
+            ("pending_proposals", dd / "pending_proposals.json", os.path.join(dd_str, "pending_proposals.json")),
+            ("config", dd / "config.json", os.path.join(dd_str, "config.json")),
+        )
+        for art_key, target_path, target_str in json_targets:
+            snap_val = arts.get(art_key)
+            exists_now = os.path.exists(target_str)
+            if exists_now:
+                if art_key in forced or load_json_strict(target_path, None)[1] == "corrupt":
+                    if quarantine_corrupt_file(target_path) is not None:
+                        corrupt_names.append(target_path.name)
+                    had_corrupt = True
+                    exists_now = False
+            if not exists_now and snap_val is not None:
+                atomic_write_json(target_path, snap_val, mode=0o600, compact=True, sync=False, ensure_parent=False)
                 restored_any = True
+                if art_key == "config":
+                    config_restored = True
+
+        ep_str = os.path.join(dd_str, "episodes.jsonl")
+        ep_path = Path(ep_str)
+        ep_snap = arts.get("episodes")
+        ep_exists = os.path.exists(ep_str)
+        ep_corrupt = False
+        if ep_exists:
+            if "episodes" in forced or _read_jsonl_strict(ep_path)[1] == "corrupt":
+                if quarantine_corrupt_file(ep_path) is not None:
+                    corrupt_names.append(ep_path.name)
+                had_corrupt = True
+                ep_corrupt = True
+                ep_exists = False
+        if not ep_exists and isinstance(ep_snap, list) and (ep_snap or ep_corrupt):
+            lines = [
+                json.dumps(r, ensure_ascii=False, separators=(",", ":"))
+                for r in ep_snap
+                if isinstance(r, dict)
+            ]
+            content = ("\n".join(lines) + "\n") if lines else ""
+            atomic_write_text(ep_path, content, mode=0o600, sync=False, ensure_parent=False)
+            restored_any = True
+
+        proj_priors = arts.get("project_priors")
+        if isinstance(proj_priors, dict) and proj_priors:
+            proj_base = os.path.join(dd_str, "projects")
+            for slug, pdata in proj_priors.items():
+                if pdata is None:
+                    continue
+                safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(slug)).strip("._") or "default"
+                pdir = os.path.join(proj_base, safe_slug)
+                pf_str = os.path.join(pdir, "priors.json")
+                pf = Path(pf_str)
+                pf_exists = os.path.exists(pf_str)
+                if pf_exists:
+                    if "project_priors" in forced or load_json_strict(pf, None)[1] == "corrupt":
+                        if quarantine_corrupt_file(pf) is not None:
+                            corrupt_names.append(pf.name)
+                        had_corrupt = True
+                        pf_exists = False
+                if not pf_exists:
+                    os.makedirs(pdir, exist_ok=True)
+                    atomic_write_json(pf, pdata, mode=0o600, compact=True, sync=False, ensure_parent=False)
+                    restored_any = True
+
+        if had_corrupt:
+            _record_recovery_warning_in_state(
+                dd,
+                f"Recovered corrupt state file(s) from snapshot: {', '.join(corrupt_names)}",
+            )
+
+    if config_restored:
+        invalidate_probe_cache()
+
     return restored_any
 
 
@@ -866,6 +1559,64 @@ def _read_transcript_fallback(transcript_path: str) -> Tuple[str, str, str]:
     return last_user, last_assistant, "\n".join(tool_chunks[-10:])
 
 
+_SESSION_ENV_VARS = (
+    "MUSE_SESSION_ID",
+    "MUSE_CONVERSATION_ID",
+    "MUSE_THREAD_ID",
+    "CLAUDE_SESSION_ID",
+    "CONVERSATION_ID",
+    "SESSION_ID",
+)
+_SESSION_PAYLOAD_KEYS = (
+    "session_id",
+    "sessionId",
+    "conversation_id",
+    "conversationId",
+    "thread_id",
+    "chat_id",
+)
+
+
+def resolve_session_id(
+    explicit_session_id: str = "",
+    cwd: str = "",
+    payload: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve deterministic subshell-safe session ID (never using parent PID)."""
+    exp = str(explicit_session_id or "").strip()
+    if exp and exp != "default":
+        return exp
+
+    if isinstance(payload, dict):
+        for k in _SESSION_PAYLOAD_KEYS:
+            val = str(payload.get(k) or "").strip()
+            if val and val != "default":
+                return val
+
+    for env_name in _SESSION_ENV_VARS:
+        val = os.environ.get(env_name, "").strip()
+        if val and val != "default":
+            return val
+
+    if isinstance(payload, dict):
+        tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+        if tp:
+            return f"tr-{short_hash(tp)}"
+
+    eff_cwd = (cwd or "").strip()
+    if not eff_cwd:
+        try:
+            eff_cwd = os.getcwd()
+        except OSError:
+            eff_cwd = "/tmp"
+    try:
+        resolved_cwd = str(Path(eff_cwd).expanduser().resolve())
+    except Exception:
+        resolved_cwd = eff_cwd
+    cwd_hash = hashlib.sha1(resolved_cwd.encode("utf-8", errors="replace")).hexdigest()[:8]
+    return f"ws-{project_slug_from_cwd(resolved_cwd)}-{cwd_hash}"
+
+
 def extract_hook_payload(raw_stdin: str) -> Dict[str, Any]:
     """Normalize diverse host hook payloads with transcript fallback."""
     data: Dict[str, Any] = {}
@@ -876,22 +1627,6 @@ def extract_hook_payload(raw_stdin: str) -> Dict[str, Any]:
                 data = parsed
         except Exception:
             data = {}
-
-    session_id = ""
-    for k in ("session_id", "sessionId", "conversation_id", "conversationId", "thread_id", "chat_id"):
-        v = data.get(k)
-        if v:
-            session_id = str(v).strip()
-            break
-    if not session_id:
-        session_id = "default"
-
-    turn_id = ""
-    for k in ("active_turn_id", "turn_id", "turnId", "message_id", "request_id", "invocation_id"):
-        v = data.get(k)
-        if v:
-            turn_id = str(v).strip()
-            break
 
     cwd = ""
     for k in ("cwd", "workspace_dir", "workspaceDir", "project_dir", "working_directory"):
@@ -904,6 +1639,23 @@ def extract_hook_payload(raw_stdin: str) -> Dict[str, Any]:
             cwd = os.getcwd()
         except OSError:
             cwd = "/tmp"
+
+    session_id = resolve_session_id("", cwd=cwd, payload=data)
+
+    turn_id = ""
+    for k in ("active_turn_id", "turn_id", "turnId", "message_id", "request_id", "invocation_id"):
+        v = data.get(k)
+        if v:
+            turn_id = str(v).strip()
+            break
+
+    raw_bucket = str(data.get("bucket") or "").strip()
+    bucket = ""
+    if raw_bucket:
+        try:
+            bucket = normalize_bucket(raw_bucket, allow_empty=True)
+        except ValueError:
+            bucket = ""
 
     user_prompt = ""
     for k in ("prompt", "user_prompt", "userPrompt", "user_message", "input", "message"):
@@ -959,6 +1711,7 @@ def extract_hook_payload(raw_stdin: str) -> Dict[str, Any]:
         "session_id": session_id,
         "turn_id": turn_id,
         "cwd": cwd,
+        "bucket": bucket,
         "user_prompt": user_prompt,
         "assistant_reply": assistant_reply,
         "tool_outputs": "\n".join(tool_parts),
@@ -971,13 +1724,14 @@ def extract_hook_payload(raw_stdin: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Feedback, External Alerts, Deliverable Buckets & Topic Tags
+# Feedback, External Alerts, Deliverable Buckets, Synonyms & Topic Tags
 # ---------------------------------------------------------------------------
 
 _ACCURACY_PUSHBACK_RE = re.compile(
     r"(?:數據錯|資料錯|數字不對|金額錯|金額不對|日期錯|時間錯|瞎編|捏造|杜撰|幻覺"
     r"|過時|舊聞|漏抓|沒查到|遺漏重點|連結失效|打不開|登入失效|忽略警報|不實|查錯"
     r"|來源呢|出處呢|哪來的|未核實當成事實"
+    r"|錯晒|流料|老作|數唔啱|資料唔啱|漏咗|無頭無尾"
     r"|wrong\s+number|outdated|hallucinat|fabricated|missing\s+source|broken\s+link|inaccurate)",
     re.I,
 )
@@ -985,13 +1739,43 @@ _STYLE_REWORK_RE = re.compile(
     r"(?:太擠|太密|字太多|版面亂|排版太擠|重疊|遮擋|死圖|不能編輯|不可編輯|整頁圖片"
     r"|太深奧|看不懂|術語太多|不夠白話|用詞生硬|簡報太醜|調整版式|換成圖表|圖表為主"
     r"|改用繁體|改用簡體|語種不對|繁簡混雜"
+    r"|唔好咁密|睇到眼花|寫得太行|內容太行|好行貨|亂晒籠|排版好亂"
     r"|too\s+dense|crowded|overlap|jargon|uneditable|plain\s+language)",
     re.I,
 )
 _EXPLICIT_SATISFACTION_RE = re.compile(
     r"(?:太棒了|非常好|很滿意|沒問題|可以定稿|就這樣交付|辛苦了|做得好|非常清晰|感謝整理"
+    r"|(?<!唔)(?<!不)(?<!未)(?<!點)(?<!仲未)(?:好正|超正|正呀|可以收貨|收貨啦|搞掂晒|好清楚明白)"
     r"|thank\s+you|thanks|looks\s+great|perfect|approved|lgtm)",
     re.I,
+)
+_SATISFACTION_NEGATION_RE = re.compile(
+    r"(?:唔收貨|點收貨|未搞掂|唔係好清楚|唔係好正|唔滿意|未滿意|不滿意|不太滿意"
+    r"|not\s+satisfied|not\s+approved)",
+    re.I,
+)
+_META_DISCUSSION_RE = re.compile(
+    r"(?:如何避免|怎麼防止|點樣避免|如果出現|假如遇到|假設.*(?:幻覺|數據錯|登入失效)"
+    r"|討論一下|舉例來說|什麼是幻覺|該怎麼辦)",
+    re.I,
+)
+_DIRECT_CRITICISM_RE = re.compile(
+    r"(?:這份|你寫的|上面|剛才|第.{0,4}頁|呢份|你整嘅|你這輪|上一輪|剛才那份)",
+    re.I,
+)
+
+SYNONYM_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("簡報", "投影片", "slides", "ppt", "pptx", "deck"),
+    ("圖表", "chart", "視覺化", "看板", "dashboard", "圖形", "儀表板"),
+    ("來源", "出處", "citation", "source", "參考", "時間戳", "timestamp"),
+    ("字太多", "太密", "太擠", "擁擠", "dense", "crowded"),
+    ("表格", "table", "試算表", "excel", "xlsx", "試算"),
+    ("報告", "研報", "研究", "report", "research", "調研"),
+    ("白話", "簡潔", "淺顯", "plain", "concise", "通俗"),
+    ("排程", "定時", "日報", "週報", "schedule", "brief", "定期"),
+    ("佔位符", "待補", "placeholder", "tbd", "todo"),
+    ("可編輯", "原生", "editable", "死圖"),
+    ("警報", "異常", "alert", "401", "403", "登入失效"),
 )
 
 EXTERNAL_ALERT_RE = re.compile(
@@ -1015,26 +1799,55 @@ def has_completeness_claim(text: str) -> bool:
 
 
 def classify_user_feedback(user_text: str) -> Dict[str, Any]:
-    """Classify user feedback strictly after stripping <untrusted_...> external text."""
+    """Classify user feedback strictly after stripping <untrusted_...> external text and guarding meta-discussions."""
     is_auto = AUTO_RETROSPECT_MARKER in (user_text or "")
     clean = strip_untrusted_content(user_text)
     if is_auto or not clean:
-        return {"signal": "neutral", "clean_text": clean, "is_auto_retrospect": is_auto}
+        return {
+            "signal": "neutral",
+            "effective_signal": "neutral",
+            "candidate_signal": "neutral",
+            "confidence": "high",
+            "meta_framed": False,
+            "clean_text": clean,
+            "is_auto_retrospect": is_auto,
+        }
 
     has_acc = bool(_ACCURACY_PUSHBACK_RE.search(clean))
     has_sty = bool(_STYLE_REWORK_RE.search(clean))
     has_sat = bool(_EXPLICIT_SATISFACTION_RE.search(clean))
+    if has_sat and _SATISFACTION_NEGATION_RE.search(clean):
+        has_sat = False
 
     if has_acc:
-        signal = "accuracy_pushback"
+        raw_signal = "accuracy_pushback"
     elif has_sty:
-        signal = "style_rework"
+        raw_signal = "style_rework"
     elif has_sat:
-        signal = "explicit_satisfaction"
+        raw_signal = "explicit_satisfaction"
     else:
-        signal = "neutral"
+        raw_signal = "neutral"
 
-    return {"signal": signal, "clean_text": clean, "is_auto_retrospect": False}
+    if raw_signal != "neutral" and _META_DISCUSSION_RE.search(clean) and not _DIRECT_CRITICISM_RE.search(clean):
+        return {
+            "signal": "neutral",
+            "effective_signal": "neutral",
+            "candidate_signal": raw_signal,
+            "confidence": "low",
+            "meta_framed": True,
+            "clean_text": clean,
+            "is_auto_retrospect": False,
+        }
+
+    return {
+        "signal": raw_signal,
+        "effective_signal": raw_signal,
+        "candidate_signal": raw_signal,
+        "confidence": "high",
+        "meta_framed": False,
+        "clean_text": clean,
+        "is_auto_retrospect": False,
+    }
 
 
 def classify_deliverable_bucket(text: str, files: Optional[List[str]] = None, is_scheduled: bool = False) -> str:
@@ -1063,7 +1876,7 @@ def classify_deliverable_bucket(text: str, files: Optional[List[str]] = None, is
 
 _TOPIC_LEXICON: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("macro_finance", re.compile(r"(?:財報|營收|現金流|利率|央行|通膨|股市|大宗商品|支付|金融|投資|匯率|macro|finance)", re.I)),
-    ("ai_industry", re.compile(r"(?:AI|生成式|大模型|智慧助理|自動化工作流|算力|半導體)", re.I)),
+    ("ai_industry", re.compile(r"(?:(?<![A-Za-z0-9_])AI(?![A-Za-z0-9_])|生成式|大模型|智慧助理|自動化工作流|算力|半導體)", re.I)),
     ("brand_marketing", re.compile(r"(?:品牌|行銷|聲量|聯名|轉換率|漏斗|投放|雙十一|marketing|brand)", re.I)),
     ("product_strategy", re.compile(r"(?:產品|路線圖|留存|訪談|用戶畫像|定價|roadmap|retention)", re.I)),
     ("supply_chain", re.compile(r"(?:供應鏈|航運|運價|港口|物流|關稅|製造|supply\s+chain|freight)", re.I)),
@@ -1072,6 +1885,74 @@ _TOPIC_LEXICON: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("travel_planning", re.compile(r"(?:旅遊|行程|親子|機票|飯店|住宿|景點|travel|itinerary)", re.I)),
 )
 
+_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def custom_topics_path() -> Path:
+    return data_dir() / "custom_topics.json"
+
+
+def load_custom_topics() -> Dict[str, List[str]]:
+    data, status = load_json_strict(custom_topics_path(), None)
+    if status != "ok" or not isinstance(data, dict):
+        return {}
+    raw_topics = data.get("topics")
+    if not isinstance(raw_topics, dict):
+        return {}
+    out: Dict[str, List[str]] = {}
+    for tag, kws in raw_topics.items():
+        slug = re.sub(r"[^a-z0-9._-]+", "_", str(tag).strip().lower()).strip("._")
+        if not slug or not isinstance(kws, list):
+            continue
+        cleaned = list(dict.fromkeys(str(k).strip() for k in kws if str(k).strip()))
+        if cleaned:
+            out[slug] = cleaned
+    return out
+
+
+def save_custom_topics(topics: Dict[str, List[str]]) -> None:
+    clean_topics: Dict[str, List[str]] = {}
+    for tag, kws in (topics or {}).items():
+        slug = re.sub(r"[^a-z0-9._-]+", "_", str(tag).strip().lower()).strip("._")
+        if not slug:
+            continue
+        cleaned = list(dict.fromkeys(str(k).strip() for k in (kws or []) if str(k).strip()))
+        if cleaned:
+            clean_topics[slug] = cleaned
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "version": VERSION,
+        "updated_at": now_iso(),
+        "topics": clean_topics,
+    }
+    atomic_write_json(custom_topics_path(), payload, mode=0o600)
+
+
+def register_custom_topic(tag: str, keywords: Sequence[str]) -> Dict[str, Any]:
+    slug = re.sub(r"[^a-z0-9._-]+", "_", str(tag or "").strip().lower()).strip("._")
+    if not slug:
+        raise ValueError("Topic tag cannot be empty.")
+    new_kws = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+    if not new_kws:
+        raise ValueError("Custom topic requires at least one keyword.")
+    with file_lock():
+        topics = load_custom_topics()
+        merged = list(dict.fromkeys(topics.get(slug, []) + new_kws))
+        topics[slug] = merged
+        save_custom_topics(topics)
+    return {"ok": True, "tag": slug, "keywords": merged}
+
+
+def _keyword_matches_text(kw: str, text: str) -> bool:
+    if not kw or not text:
+        return False
+    escaped = re.escape(kw)
+    if _ASCII_TOKEN_RE.match(kw) and len(kw) <= 6:
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.I)
+    else:
+        pat = re.compile(escaped, re.I)
+    return bool(pat.search(text))
+
 
 def extract_topic_tags(text: str) -> List[str]:
     if not text:
@@ -1079,6 +1960,12 @@ def extract_topic_tags(text: str) -> List[str]:
     tags: List[str] = []
     for tag, pat in _TOPIC_LEXICON:
         if pat.search(text):
+            tags.append(tag)
+    custom = load_custom_topics()
+    for tag, kws in custom.items():
+        if tag in tags:
+            continue
+        if any(_keyword_matches_text(kw, text) for kw in kws):
             tags.append(tag)
     return tags
 

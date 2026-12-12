@@ -1,0 +1,70 @@
+name: Offline CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Python and shell entrypoint syntax
+        run: |
+          python3 -V
+          sh -n install_on_muse.sh
+
+      - name: Run offline unit and migration tests
+        run: |
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 LANG=C.UTF-8 \
+            python3 -I -B -m unittest discover -s tests -v
+
+      - name: Blank-directory E2E init, audit, and selftest
+        run: |
+          set -eu
+          TMP_CI_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_CI_DIR"' EXIT
+          mkdir -p "$TMP_CI_DIR/home" "$TMP_CI_DIR/persist" "$TMP_CI_DIR/data" "$TMP_CI_DIR/engine" "$TMP_CI_DIR/work"
+          env -i \
+            PATH=/usr/local/bin:/usr/bin:/bin \
+            LC_ALL=C.UTF-8 \
+            LANG=C.UTF-8 \
+            HOME="$TMP_CI_DIR/home" \
+            MUSE_PERSISTENT_ROOT="$TMP_CI_DIR/persist" \
+            MUSE_RSI_DATA_DIR="$TMP_CI_DIR/data" \
+            MUSE_RSI_ENGINE_DIR="$TMP_CI_DIR/engine" \
+            python3 -I -B scripts/muse_rsi_cli.py init \
+              --cwd "$TMP_CI_DIR/work" \
+              --persistent-root "$TMP_CI_DIR/persist" \
+              --json
+          env -i \
+            PATH=/usr/local/bin:/usr/bin:/bin \
+            LC_ALL=C.UTF-8 \
+            LANG=C.UTF-8 \
+            HOME="$TMP_CI_DIR/home" \
+            MUSE_PERSISTENT_ROOT="$TMP_CI_DIR/persist" \
+            MUSE_RSI_DATA_DIR="$TMP_CI_DIR/data" \
+            MUSE_RSI_ENGINE_DIR="$TMP_CI_DIR/engine" \
+            python3 -I -B scripts/muse_rsi_cli.py govern audit \
+              --cwd "$TMP_CI_DIR/work" \
+              --json
+          env -i \
+            PATH=/usr/local/bin:/usr/bin:/bin \
+            LC_ALL=C.UTF-8 \
+            LANG=C.UTF-8 \
+            HOME="$TMP_CI_DIR/home" \
+            MUSE_PERSISTENT_ROOT="$TMP_CI_DIR/persist" \
+            MUSE_RSI_DATA_DIR="$TMP_CI_DIR/data" \
+            MUSE_RSI_ENGINE_DIR="$TMP_CI_DIR/engine" \
+            python3 -I -B scripts/muse_rsi_cli.py govern selftest \
+              --json
