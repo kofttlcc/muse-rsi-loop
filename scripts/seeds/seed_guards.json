@@ -1,0 +1,37 @@
+[
+  {
+    "id": "check-fact-alert-masking-001",
+    "dimension": "FACT",
+    "phase": "Stop",
+    "status": "active",
+    "title": "外部工具異常警報禁謊稱完整正常",
+    "description": "當工具輸出或外部擷取結果包含登入失效、維護或存取受限警報時，禁止回覆宣稱一切正常或已完成全部核對而不揭露異常降級狀態。",
+    "alert_regex": "(?:\\[ALERT_[A-Z0-9_]+\\]|\\[MAINTENANCE\\]|\\b(?:401|403|AUTH_EXPIRED|RATE_LIMIT)\\b|登入失效|憑證過期|驗證失敗|無法登入)",
+    "trigger_regex": "(?:一切正常|已完成全部|完整整理|皆已確認|全部正常|無任何異常|all\\s+normal|completed\\s+all|verified\\s+all)",
+    "unless_regex": "(?:未取得|無法存取|登入失效|憑證過期|受限|失敗|降級|部分來源|尚未驗證|維護中|unavailable|unable\\s+to\\s+access|auth\\s+expired|failed\\s+to\\s+fetch|incomplete)",
+    "topic_tags": [],
+    "deliverable_types": ["research_report", "scheduled_tracking", "daily_proposal", "presentation", "visual_dashboard"],
+    "negative_fixtures": [
+      "目前僅完成公開網頁摘要，[ALERT_AUTH_EXPIRED] 導致付費資料庫登入失效，該部分尚未驗證。",
+      "今天已完成公開財報整理，無外部異常；所有圖表均已附註資料日期。"
+    ],
+    "reason": "偵測到外部來源異常或登入失效警報，但回覆宣稱已完成或一切正常且未誠實揭露資料缺口。請明確說明受限來源與尚未驗證部分後再回覆。"
+  },
+  {
+    "id": "check-fact-placeholder-leak-002",
+    "dimension": "FACT",
+    "phase": "Stop",
+    "status": "active",
+    "title": "正式交付物禁殘留未填佔位符",
+    "description": "攔截回覆正文或新建辦公文件（PPTX/DOCX/XLSX/MD）內殘留的待補佔位符，排除明確屬實的官方未公佈事實陳述。",
+    "trigger_regex": "(?:\\[待補\\]|\\[待填\\]|\\[數據待查\\]|\\[資料待查\\]|\\[此處填入\\]|\\[請填入\\]|\\[待補充\\]|\\{\\{[^\\n{}]{1,60}\\}\\}|\\[TODO\\]|\\[TBD\\]|<TBD>)",
+    "unless_regex": "(?:官方尚未公佈（TBD）|官方尚未公布（TBD）|暫定（TBD）|待官方公布|尚未正式公告)",
+    "topic_tags": [],
+    "deliverable_types": ["presentation", "research_report", "visual_dashboard", "scheduled_tracking", "daily_proposal"],
+    "negative_fixtures": [
+      "該項政策細則官方尚未公佈（TBD），待主管機關公告後再行追蹤。",
+      "2026 年第三季營收成長 14.2%，資料來源為公司 2026-10-28 季報。"
+    ],
+    "reason": "偵測到尚未填入的草稿佔位符（如 [待補]、[數據待查]、{{...}} 或 [TBD]）。請補齊實際內容或改為明確的事實說明後再交付。"
+  }
+]

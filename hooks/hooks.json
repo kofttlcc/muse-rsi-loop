@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'for d in \"${CLAUDE_PLUGIN_ROOT:-}\" \"${MUSE_PLUGIN_ROOT:-}\" \".\" \"$HOME/.muse-rsi/engine\"; do [ -n \"$d\" ] && [ -f \"$d/scripts/hook_user_prompt.py\" ] && exec python3 -B \"$d/scripts/hook_user_prompt.py\"; done; printf \"{}\\n\"'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'for d in \"${CLAUDE_PLUGIN_ROOT:-}\" \"${MUSE_PLUGIN_ROOT:-}\" \".\" \"$HOME/.muse-rsi/engine\"; do [ -n \"$d\" ] && [ -f \"$d/scripts/hook_stop.py\" ] && exec python3 -B \"$d/scripts/hook_stop.py\"; done; printf \"{}\\n\"'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

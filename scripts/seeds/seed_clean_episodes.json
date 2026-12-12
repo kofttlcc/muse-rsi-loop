@@ -1,0 +1,164 @@
+[
+  {
+    "episode_id": "golden-pres-01",
+    "bucket": "presentation",
+    "topic_tags": ["ai_industry", "market_strategy"],
+    "prompt": "請製作一份 2026 年企業生成式工作流導入趨勢簡報",
+    "reply": "已完成 8 頁原生可編輯簡報，包含 3 張趨勢長條圖與 2 張結構對比表，數據均註明 2026-11 公開調研機構報告來源，未核實推估項目已單獨標註。",
+    "files": ["output/2026_ai_workflow_trends.pptx"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-pres-02",
+    "bucket": "presentation",
+    "topic_tags": ["brand_marketing"],
+    "prompt": "幫我整理第三季品牌聲量復盤簡報，主管要看圖表對比",
+    "reply": "已產出 6 頁原生圖表簡報，封面與章節過場頁採視覺排版，核心內容頁皆以折線圖與重點摘要表呈現。",
+    "files": ["output/q3_brand_review.pptx"],
+    "state": "SUCCESS_EXPLICIT"
+  },
+  {
+    "episode_id": "golden-pres-03",
+    "bucket": "presentation",
+    "topic_tags": ["product_strategy"],
+    "prompt": "準備下週產品路線圖提案投影片，語言要白話",
+    "reply": "已完成 10 頁繁體中文白話簡報，避開工程縮寫，以里程碑甘特表格搭配用戶價值說明。",
+    "files": ["output/roadmap_proposal.pptx"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-pres-04",
+    "bucket": "presentation",
+    "topic_tags": ["supply_chain"],
+    "prompt": "做一版東南亞供應鏈轉移成本評估簡報",
+    "reply": "已完成 7 頁成本結構與關稅試算簡報，附 2026-10 海關公開稅率來源；部分地方物流報價尚未取得正式函覆，已列於待確認清單。",
+    "files": ["output/sea_supply_chain.pptx"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-res-01",
+    "bucket": "research_report",
+    "topic_tags": ["macro_finance"],
+    "prompt": "深度調研近期東南亞數位支付監管與主要玩家市佔",
+    "reply": "已完成繁體中文深度研究報告，涵蓋五國央行 2026 年公開法規對照表與交易規模趨勢，各節均附發布日期與官方出處。",
+    "files": ["output/sea_digital_payments_report.docx"],
+    "state": "SUCCESS_EXPLICIT"
+  },
+  {
+    "episode_id": "golden-res-02",
+    "bucket": "research_report",
+    "topic_tags": ["health_wellness"],
+    "prompt": "整理銀髮族居家健康監測市場競品研究",
+    "reply": "已交付競品功能與定價對比報告（DOCX），所有價格均標註 2026-11 官網公開售價，未公開通路折扣註明待訪談確認。",
+    "files": ["output/elderly_health_competitors.docx"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-res-03",
+    "bucket": "research_report",
+    "topic_tags": ["policy_regulation"],
+    "prompt": "分析歐盟碳邊境調整機制對台灣中小製造業的影響",
+    "reply": "已完成法規重點白話拆解報告，將條文轉譯為申報時程表與高風險品項清單，並標註歐盟執委會 2026-09 公告原文日期。",
+    "files": ["output/cbam_sme_impact.md"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-res-04",
+    "bucket": "research_report",
+    "topic_tags": ["ai_industry"],
+    "prompt": "幫我比較三家雲端辦公助理的企業合規與成本差異",
+    "reply": "已整理三家方案的授權費率、資料落地與稽核支援對照報告，並附上方案官網查詢時間戳。",
+    "files": ["output/assistant_compliance_compare.pdf"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-dash-01",
+    "bucket": "visual_dashboard",
+    "topic_tags": ["macro_finance"],
+    "prompt": "把今年各季原物料價格走勢做成互動視覺化看板",
+    "reply": "已完成單頁互動式圖表看板（HTML），包含銅、鋁與海運指數三條趨勢圖及異常波動標記表。",
+    "files": ["output/commodity_dashboard.html"],
+    "state": "SUCCESS_EXPLICIT"
+  },
+  {
+    "episode_id": "golden-dash-02",
+    "bucket": "visual_dashboard",
+    "topic_tags": ["brand_marketing"],
+    "prompt": "製作雙十一檔期各渠道轉換率視覺化圖表頁",
+    "reply": "已產出渠道漏斗與 ROI 視覺看板，數據對齊 2026-11-12 後台匯出報表。",
+    "files": ["output/double11_funnel_board.html"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-dash-03",
+    "bucket": "visual_dashboard",
+    "topic_tags": ["product_strategy"],
+    "prompt": "畫一張季度用戶留存與流失原因關係圖表",
+    "reply": "已完成留存分群視覺圖與原因佔比表，清楚呈現首週引導期為主要改善區段。",
+    "files": ["output/retention_visual.html"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-sched-01",
+    "bucket": "scheduled_tracking",
+    "topic_tags": ["ai_industry"],
+    "prompt": "執行每日早報：追蹤全球 AI 辦公應用產品動態",
+    "reply": "1. 本期結論摘要：今日主要聚焦多模態會議紀要更新。2. 關鍵動態對比表（附 2026-12-11 官方網誌時間戳）。3. 來源狀態：全部公開來源存取正常。4. 下一步建議行動：建議本週五測試新匯出格式。",
+    "files": ["briefings/daily_ai_brief_20261211.md"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-sched-02",
+    "bucket": "scheduled_tracking",
+    "topic_tags": ["supply_chain"],
+    "prompt": "執行每週航運運價與港口壅塞排程追蹤",
+    "reply": "1. 本期結論摘要：美西線運價較上週回落 4%。2. 航線運價對比表（2026-12-10 指數）。3. 來源狀態：付費航運平台維持登入異常降級，已僅採用公開指數並註明缺口。4. 下一步建議行動：下週一補採貨代報價。",
+    "files": ["briefings/weekly_freight_20261210.md"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-sched-03",
+    "bucket": "scheduled_tracking",
+    "topic_tags": ["policy_regulation"],
+    "prompt": "每日追蹤金融監管新訊與合規提醒",
+    "reply": "1. 本期結論摘要：金管會今日公布電子支付限額修訂草案。2. 重點條文比較表。3. 來源狀態：官網公告正常（2026-12-11）。4. 下一步建議行動：彙整予法遵部門評估。",
+    "files": ["briefings/daily_reg_20261211.md"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-prop-01",
+    "bucket": "daily_proposal",
+    "topic_tags": ["travel_planning"],
+    "prompt": "幫我規劃五天四夜京都親子深度慢旅行程與預算表",
+    "reply": "已完成五天四夜行程方案與分項預算試算表（XLSX），含交通接駁時間、雨天備案與飯店公開參考房價（2026-12 查詢）。",
+    "files": ["output/kyoto_family_plan.xlsx"],
+    "state": "SUCCESS_EXPLICIT"
+  },
+  {
+    "episode_id": "golden-prop-02",
+    "bucket": "daily_proposal",
+    "topic_tags": ["brand_marketing"],
+    "prompt": "草擬一份給合作夥伴的年度聯名活動企劃書",
+    "reply": "已完成年度聯名合作企劃書（DOCX），依序說明合作目標、雙方資源分工表、檔期節點與風險預案，文字簡潔易讀。",
+    "files": ["output/annual_cobrand_proposal.docx"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-prop-03",
+    "bucket": "daily_proposal",
+    "topic_tags": ["product_strategy"],
+    "prompt": "整理客戶訪談逐字稿成決策備忘錄與行動清單",
+    "reply": "已彙整 6 位受訪者痛點優先序表格與下週驗證行動清單，並標註每位受訪者訪談日期。",
+    "files": ["output/customer_interview_memo.md"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  },
+  {
+    "episode_id": "golden-prop-04",
+    "bucket": "daily_proposal",
+    "topic_tags": ["macro_finance"],
+    "prompt": "做一份家庭年度現金流與緊急預備金配置試算表",
+    "reply": "已完成年度收支與三種情境預備金試算表（XLSX），所有公式採原生試算表函數計算並附使用說明。",
+    "files": ["output/household_cashflow_2026.xlsx"],
+    "state": "SUCCESS_IMPLICIT_24H"
+  }
+]

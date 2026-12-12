@@ -1,0 +1,8 @@
+{
+  "name": "muse-rsi-loop",
+  "version": "1.0.0",
+  "description": "Offline self-evolving personal assistant quality loop for deep research, visual presentations, dashboards, proposals, and scheduled briefings.",
+  "author": {
+    "name": "Muse-RSI"
+  }
+}
