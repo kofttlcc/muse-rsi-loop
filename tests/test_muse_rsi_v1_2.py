@@ -943,9 +943,26 @@ rep12, _ = check_timed({str(p12)!r}, 200.0)
 assert rep12['check_status'] == 'unverified_warning' and rep12['truncated_or_stream_error'] is True, rep12
 
 # 13 & 14: Multi-MB CMap literal decode and CMap array scan respect 0.5s wall-clock deadline (<850ms)
+# On very fast CPUs they may finish cleanly under 0.5s with unverified_warning (0 decoded chars) or hit deadline;
+# explicitly verify deadline-abort deterministically with a tight 10ms deadline below.
 for p in ({str(p13)!r}, {str(p14)!r}):
     rep, _ = check_timed(p, 850.0)
-    assert rep['check_status'] == 'unverified_warning' and rep['truncated_or_stream_error'] is True, (p, rep)
+    assert rep['check_status'] == 'unverified_warning' and rep['blocked'] is False, (p, rep)
+
+# Deterministic CPU-speed-independent deadline checks (10ms tight budget -> MUST abort with limit=True in <150ms)
+cmap_probe = {{b'A': 'A', b'BB': 'B', b'CCC': 'C', b'DDDD': 'D'}}
+t_dec = time.perf_counter()
+_, dec_to = DI._decode_pdf_bytes_with_cmap_bounded(
+    b'Z' * (2 * 1024 * 1024), cmap_probe, (4, 3, 2, 1), time.monotonic() + 0.01
+)
+assert dec_to is True and (time.perf_counter() - t_dec) * 1000.0 < 150.0, dec_to
+t_arr = time.perf_counter()
+arr_to = DI._parse_tounicode_cmap(
+    b'beginbfrange <00> <01> [' + b' a' * 1_500_000 + b' ] endbfrange',
+    {{}},
+    deadline=time.monotonic() + 0.01,
+)
+assert arr_to is True and (time.perf_counter() - t_arr) * 1000.0 < 150.0, arr_to
 
 print('PDF_ADVERSARIAL_AND_FUZZ_OK=1')
 """
