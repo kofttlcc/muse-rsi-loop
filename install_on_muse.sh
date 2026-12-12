@@ -54,9 +54,15 @@ RUNTIME_WHITELIST_FILES = (
     "agents/rsi_deliverable_reviewer.md",
     "hooks/hooks.json",
     "install_on_muse.sh",
+    "scripts/_audit.py",
+    "scripts/_bundle.py",
+    "scripts/_classify.py",
     "scripts/_core.py",
+    "scripts/_doc_inspect.py",
     "scripts/_guards.py",
+    "scripts/_proposals.py",
     "scripts/_retrospect.py",
+    "scripts/_storage_sync.py",
     "scripts/_store.py",
     "scripts/hook_stop.py",
     "scripts/hook_user_prompt.py",
@@ -74,9 +80,15 @@ RUNTIME_WHITELIST_FILES = (
 
 EXECUTABLE_REL_PATHS = frozenset({
     "install_on_muse.sh",
+    "scripts/_audit.py",
+    "scripts/_bundle.py",
+    "scripts/_classify.py",
     "scripts/_core.py",
+    "scripts/_doc_inspect.py",
     "scripts/_guards.py",
+    "scripts/_proposals.py",
     "scripts/_retrospect.py",
+    "scripts/_storage_sync.py",
     "scripts/_store.py",
     "scripts/hook_stop.py",
     "scripts/hook_user_prompt.py",
@@ -97,7 +109,7 @@ def _read_plugin_version(root: Path) -> str:
             return str(data["version"])
     except Exception:
         pass
-    return "1.1.0"
+    return "1.2.0"
 
 def _skill_dir_sha256(skill_dir: Path) -> str:
     h = hashlib.sha256()

@@ -55,11 +55,20 @@ sh ./install_on_muse.sh
 3. **收到使用者退件批評、明確好評定稿、常駐習慣指示或需撤銷誤歸因回饋時**：執行
    `python3 -B ~/.muse-rsi/engine/scripts/muse_rsi_cli.py feedback --cwd "$(pwd)" --signal "<accuracy_pushback|style_rework|explicit_satisfaction|undo>" --note "<使用者回饋>" [--session-id "<會話ID>"] --json`
    記錄歸因與多輪返工突破鏈，或透過 `--signal undo` 單次原子撤銷最近一筆誤計歸因。
-4. **查詢記憶健康、註冊自訂專題、審批演化提案或停用規則時**：
-   - 健康檢核與雙重自檢：`govern status --json`、`govern audit --cwd "$(pwd)" --json`、`govern selftest --json`
+4. **查詢記憶健康、升級資料結構、註冊自訂專題、審批演化提案或回報護欄誤攔時**：
+   - 健康檢核、資料遷移與雙重自檢：
+     - `govern status --json`（含提案核准率與護欄誤攔率摘要）
+     - `govern audit [--auto-migrate] --cwd "$(pwd)" --json`（預設唯讀健檢；僅於明確加上 `--auto-migrate` 時自動升級舊版資料結構）
+     - `govern migrate --cwd "$(pwd)" --json`（主動將舊版記憶檔無損升級至最新結構並同步快照）
+     - `govern selftest --json`
    - 註冊自訂專題關鍵詞：`govern add-topic --tag "<專題代號>" --keywords "<詞1,詞2>" --json`
-   - 檢視與核准／退回演化提案：`govern proposals --json`、`govern approve-proposal --id "<提案ID>" --json`、`govern reject-proposal --id "<提案ID>" --json`
-   - 列出或停用經驗卡：`govern list --json`、`govern retire --id "<卡片ID>" --json`
+   - 檢視與核准／退回演化提案：
+     - `govern proposals --json`
+     - `govern approve-proposal --id "<提案ID>" --json`
+     - `govern reject-proposal --id "<提案ID>" --reason "<退回原因>" --json`
+   - 回報護欄誤攔與列出／停用經驗卡：
+     - `govern report-false-block --rule-id "<規則ID>" [--note "<說明>"] --json`
+     - `govern list --json`、`govern retire --id "<卡片ID>" --json`
 
 ### 步驟 3：建立每日定時復盤排程（Scheduled Task）
 
@@ -94,7 +103,7 @@ cd ./muse-rsi-loop
 sh ./install_on_muse.sh
 ```
 
-即使跳過執行安裝腳本，直接透過解壓目錄內的技能呼叫 `./scripts/muse_rsi_cli.py`，引擎內部熱路徑操作（如快取命中與快照檢查）可於 `< 5 ms` 內完成；單次 CLI 子程序冷啟動則約 `100–130 ms`（含 Python 直譯器啟動與離線自舉檢查）。
+即使跳過執行安裝腳本，直接透過解壓目錄內的技能呼叫 `./scripts/muse_rsi_cli.py`，引擎內部熱路徑操作（快取自舉檢查約 `0.9 ms`、微虛擬機重置快照還原約 `1.6 ms`）皆可於 `< 5 ms` 內完成；單次 CLI 子程序執行中位數則為 `govern status` 約 `57 ms`、`preflight` 約 `97 ms`（含 Python 直譯器啟動與離線自舉檢查）。
 
 ---
 
@@ -109,3 +118,42 @@ sh ./install_on_muse.sh
   python3 -B ~/.muse-rsi/engine/scripts/muse_rsi_cli.py bundle export --out ./muse-rsi-backup.zip --json
   python3 -B ~/.muse-rsi/engine/scripts/muse_rsi_cli.py bundle import --in ./muse-rsi-backup.zip --mode merge --json
   ```
+
+---
+
+## 五、能力邊界與本質限制（必讀）
+
+為避免過度期待，本外掛的設計邊界與已知限制明確揭露如下：
+
+### 1. 離線規則與輕量本地相似度（無語義向量模型）
+
+本外掛堅持 100% 離線與零第三方套件，因此回饋歸因與經驗卡召回採用**關鍵字匹配、內建中／英／粵雙語同義詞表與中文雙字組（CJK 2-gram）重疊**，**不包含大型語義向量模型（embedding）或雲端深度語義理解**。
+
+- **本機 12 筆語料實測對照（12 張個人化卡片＋6 張種子卡，量測指標 `Hit@3`）**：
+  - 語料涵蓋直述中文、中英粵混雜與同義改寫（如 `slide deck / crowded`、`儀表板 / chart`、`weekly brief`、`TBD / placeholder`、`editable`），以及無共同詞根的純抽象改寫（如以「做得賞心悅目、版面清爽舒服一點」對應「配色上限三色並留白」）。
+  - **純字面關鍵字子字串比對**：`5 / 12`（`41.7%`）
+  - **v1.2.0 雙語同義詞＋雙字組相似度**：`11 / 12`（`91.7%`）
+- **本質邊界**：跨同義詞與跨語種改寫的召回率顯著提升，但面對**完全沒有共享字組或同義詞對應的純抽象表達**（例如上例中的純抽象風格描述），系統仍會漏抓；遇到反覆出現的新領域術語時，建議透過 `govern add-topic` 主動擴充專題關鍵詞。
+
+### 2. 事件掛鉤在 Muse 環境屬軟性約束
+
+- `hooks/hooks.json` 內建的對話前／對話後掛鉤採**異常放行（fail-open）**策略，任何腳本例外或逾時都不會中斷正常對話。
+- 在不具備原生系統層強制攔截掛鉤的 Muse 個人助理環境中，掛鉤機制屬於**軟性約束**；核心防線的實際生效，仰賴步驟 2 寫入的專案常駐指令（`templates/muse_project_instructions.md`）與三大技能（`rsi-preflight`、`rsi-delivery-gate`、`rsi-retrospect`）主動呼叫 CLI 執行檢核與登錄，並非作業系統層級的硬性強制攔截。
+
+### 3. 啟動耗時實測對照與 CI 基準門檻
+
+以下為同一台 Linux ARM64 主機上以隔離模式（`python3 -I -B`）執行 5 次熱啟動取中位數的實測演進：
+
+| 版本 | `govern status --json` 中位數 | `preflight --json` 中位數 | 備註 |
+| --- | ---: | ---: | --- |
+| `v1.0.0` | `~125 ms` | `~121 ms` | 初版輕量架構 |
+| `v1.1.0` | `~193 ms` | `~191 ms` | 功能擴充後單體模組載入變重 |
+| `v1.2.0` | **`56.97 ms`** | **`96.85 ms`** | 模組拆分＋按需延遲載入＋純 `os.path` 熱路徑 |
+
+- **引擎內部熱路徑實測（5 次中位數）**：快取命中自舉檢查 **`0.88 ms`**（門檻 `< 5 ms`）；微虛擬機清空重置後的 4 類狀態檔快照自癒還原 **`1.56 ms`**（門檻 `< 3 ms`）。
+- **公開倉庫 CI 容忍上限**：為相容共享雲端 CI 主機的效能波動，自動化驗證對單次 CLI 呼叫設定 **`300 ms`** 容忍上限；本機優化目標維持於 `< 150 ms`。
+
+### 4. 適用與不適用情境
+
+- **適用情境**：重視 100% 離線與資料不出機、希望 Muse 長期記住個人簡報版面／研究口徑／定時早報偏好、並在正式交件前自動防堵佔位符殘留、整頁死圖、文字重疊與忽略外部異常警報的日常知識工作。
+- **不適用情境**：需要開放式深層語義向量檢索、需要跨多人雲端即時協作同步、或要求平台層強制硬阻斷（無法靠常駐指令與自主體檢約束）的高管制場景。

@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
-"""UserPromptSubmit hook entrypoint for muse-rsi-loop (fail-open, offline stdlib)."""
+"""UserPromptSubmit hook entrypoint for muse-rsi-loop v1.2.0 (fail-open, offline stdlib)."""
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 
 sys.dont_write_bytecode = True
 
-import json
-from pathlib import Path
-from typing import List
+_SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
-
-import _core as C
+import _classify as CL
 import _retrospect as R
 
 
 def _format_context(res: dict) -> str:
-    lines: List[str] = []
+    lines = []
     cards = res.get("cards") or []
     if cards:
         lines.append(f"[Muse-RSI 先驗交付提醒 | 任務分類: {res.get('bucket', 'daily_proposal')}]")
@@ -36,7 +34,7 @@ def _format_context(res: dict) -> str:
 def main() -> int:
     try:
         raw_stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
-        payload = C.extract_hook_payload(raw_stdin)
+        payload = CL.extract_hook_payload(raw_stdin)
         if payload.get("is_auto_retrospect"):
             print("{}")
             return 0

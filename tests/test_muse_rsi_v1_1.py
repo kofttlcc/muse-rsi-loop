@@ -1661,7 +1661,7 @@ class MuseRsiV11Tests(unittest.TestCase):
         # Version parity & template size cap & LICENSE
         self.assertTrue((PLUGIN_SRC / "LICENSE").is_file())
         manifest = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest.get("version"), "1.1.0")
+        self.assertEqual(manifest.get("version"), "1.2.0")
         tmpl_bytes = (PLUGIN_SRC / "templates" / "muse_project_instructions.md").read_bytes()
         self.assertLessEqual(len(tmpl_bytes), 1800)
 
@@ -1772,7 +1772,7 @@ class MuseRsiV11Tests(unittest.TestCase):
         for sname in ("rsi-preflight", "rsi-delivery-gate", "rsi-retrospect"):
             s_stamp = inst_home / ".config" / "muse" / "skills" / sname / ".muse_rsi_skill_stamp.json"
             self.assertTrue(s_stamp.is_file(), f"Missing stamp: {s_stamp}")
-            self.assertEqual(json.loads(s_stamp.read_text(encoding="utf-8"))["version"], "1.1.0")
+            self.assertEqual(json.loads(s_stamp.read_text(encoding="utf-8"))["version"], "1.2.0")
 
         # With --auto-approve: approve IS called
         muse_log.unlink()
@@ -2018,23 +2018,126 @@ class MuseRsiV11Tests(unittest.TestCase):
         self.assertEqual(db_bv1["schema_version"], 2)
 
     # ------------------------------------------------------------------
-    # 15. Packager --repo-dir Compliance Check (Source Workspace Only)
+    # 15. Zero-Skip Public Repo & Installer Whitelist Hygiene Check (R4 + R5)
     # ------------------------------------------------------------------
-    @unittest.skipUnless((TOOLS_DIR / "pack_export.py").is_file(), "pack_export.py only in source workspace")
     def test_15_pack_export_repo_dir_and_test_hygiene(self) -> None:
-        tmp_dist = self.tmp_root / "p_dist"
-        tmp_repo = self.tmp_root / "p_repo"
-        res = _run_py_isolated(
-            TOOLS_DIR / "pack_export.py",
-            ["--src", str(PLUGIN_SRC), "--dist", str(tmp_dist), "--repo-dir", str(tmp_repo)],
-            env=_isolated_env(),
+        expected_whitelist = (
+            ".claude-plugin/plugin.json",
+            "LICENSE",
+            "README.md",
+            "agents/rsi_deliverable_reviewer.md",
+            "hooks/hooks.json",
+            "install_on_muse.sh",
+            "scripts/_audit.py",
+            "scripts/_bundle.py",
+            "scripts/_classify.py",
+            "scripts/_core.py",
+            "scripts/_doc_inspect.py",
+            "scripts/_guards.py",
+            "scripts/_proposals.py",
+            "scripts/_retrospect.py",
+            "scripts/_storage_sync.py",
+            "scripts/_store.py",
+            "scripts/hook_stop.py",
+            "scripts/hook_user_prompt.py",
+            "scripts/muse_rsi_cli.py",
+            "scripts/seeds/seed_clean_episodes.json",
+            "scripts/seeds/seed_guards.json",
+            "scripts/seeds/seed_priors.json",
+            "skills/rsi-delivery-gate/SKILL.md",
+            "skills/rsi-preflight/SKILL.md",
+            "skills/rsi-retrospect/SKILL.md",
+            "skills/rsi-retrospect/references/attribution_rules.md",
+            "templates/muse_daily_schedule_prompt.md",
+            "templates/muse_project_instructions.md",
         )
-        self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
-        summary = json.loads(res.stdout)
-        self.assertTrue(summary["ok"])
-        self.assertEqual(summary["violations"], [])
-        self.assertEqual(summary["warnings"], [])
-        self.assertEqual(summary["sanitized_test_files"], [])
+        self.assertEqual(len(expected_whitelist), 28)
+
+        # 15a. R4: Every runtime script in PLUGIN_SRC/scripts must be <= 1,200 lines
+        script_files = sorted((PLUGIN_SRC / "scripts").glob("*.py"))
+        self.assertEqual(len(script_files), 13, [p.name for p in script_files])
+        for sf in script_files:
+            line_count = len(sf.read_text(encoding="utf-8").splitlines())
+            self.assertLessEqual(
+                line_count,
+                1200,
+                f"Runtime script {sf.name} has {line_count} lines (exceeds 1,200-line limit)",
+            )
+
+        # 15b. Simulated full GitHub repo (including tests/, .github/workflows/ci.yml, docs/reviews/sample.md)
+        sim_repo = self.tmp_root / "sim_full_repo"
+        sim_home = self.tmp_root / "sim_home"
+        sim_pers = self.tmp_root / "sim_pers"
+        sim_ws = self.tmp_root / "sim_ws"
+        for d in (sim_repo, sim_home, sim_pers, sim_ws):
+            d.mkdir(parents=True, exist_ok=True)
+
+        for rel in expected_whitelist:
+            dst = sim_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(PLUGIN_SRC / rel, dst, follow_symlinks=False)
+
+        # Add repo-only directories that install_on_muse.sh MUST exclude from ~/.muse-rsi/engine
+        (sim_repo / "tests").mkdir(parents=True, exist_ok=True)
+        (sim_repo / "tests" / "test_repo_only_fixture.py").write_text("# repo-only test\n", encoding="utf-8")
+        (sim_repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (sim_repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+        (sim_repo / "docs" / "reviews").mkdir(parents=True, exist_ok=True)
+        (sim_repo / "docs" / "reviews" / "sample.md").write_text("# Evaluation Review\n", encoding="utf-8")
+
+        sim_env = _isolated_env(
+            {
+                "HOME": str(sim_home),
+                "MUSE_PERSISTENT_ROOT": str(sim_pers),
+            }
+        )
+        r_inst = subprocess.run(
+            ["/bin/sh", str(sim_repo / "install_on_muse.sh"), "--persistent-root", str(sim_pers)],
+            cwd=str(sim_repo),
+            env=sim_env,
+            text=True,
+            capture_output=True,
+            timeout=20.0,
+        )
+        self.assertEqual(r_inst.returncode, 0, f"install_on_muse.sh failed:\n{r_inst.stdout}\n{r_inst.stderr}")
+
+        installed_engine = sim_home / ".muse-rsi" / "engine"
+        self.assertTrue(installed_engine.is_dir())
+        self.assertFalse((installed_engine / "tests").exists(), "tests/ leaked into ~/.muse-rsi/engine")
+        self.assertFalse((installed_engine / ".github").exists(), ".github/ leaked into ~/.muse-rsi/engine")
+        self.assertFalse((installed_engine / "docs").exists(), "docs/ leaked into ~/.muse-rsi/engine")
+
+        copied_files: set[str] = set()
+        for root_str, dirnames, filenames in os.walk(installed_engine, topdown=True, followlinks=False):
+            root_path = Path(root_str)
+            for dname in dirnames:
+                dp = root_path / dname
+                self.assertFalse(os.path.islink(dp), f"Symlink dir copied: {dp}")
+                self.assertNotEqual(dname, "__pycache__")
+            for fname in filenames:
+                fp = root_path / fname
+                self.assertFalse(os.path.islink(fp), f"Symlink file copied: {fp}")
+                self.assertFalse(fname.endswith((".pyc", ".pyo")))
+                rel = fp.relative_to(installed_engine).as_posix()
+                copied_files.add(rel)
+
+        self.assertEqual(
+            copied_files - {".engine_stamp.json"},
+            set(expected_whitelist),
+            f"Installed engine file set mismatch: extra={copied_files - set(expected_whitelist)}, missing={set(expected_whitelist) - copied_files}",
+        )
+
+        # Verify installed CLI passes govern audit --json (healthy: True) and govern selftest --json (ok: True)
+        installed_cli = installed_engine / "scripts" / "muse_rsi_cli.py"
+        r_aud = _run_py_isolated(installed_cli, ["govern", "audit", "--cwd", str(sim_ws), "--json"], env=sim_env)
+        self.assertEqual(r_aud.returncode, 0, f"Installed govern audit failed:\n{r_aud.stdout}\n{r_aud.stderr}")
+        aud_doc = json.loads(r_aud.stdout)
+        self.assertTrue(aud_doc.get("healthy"), aud_doc)
+        self.assertEqual(aud_doc.get("issues"), [])
+
+        r_self = _run_py_isolated(installed_cli, ["govern", "selftest", "--json"], env=sim_env)
+        self.assertEqual(r_self.returncode, 0, f"Installed govern selftest failed:\n{r_self.stdout}\n{r_self.stderr}")
+        self.assertTrue(json.loads(r_self.stdout).get("ok"))
 
 
 if __name__ == "__main__":

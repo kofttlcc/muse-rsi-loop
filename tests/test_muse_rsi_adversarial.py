@@ -8,6 +8,9 @@ Designed to run cleanly under `env -i PATH=/usr/bin:/bin python3 -I -B tests/tes
 
 from __future__ import annotations
 
+import ast
+import gzip
+import io
 import json
 import os
 import re
@@ -15,18 +18,200 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 MUSE_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_SRC = MUSE_ROOT / "plugin_src" if (MUSE_ROOT / "plugin_src").is_dir() else MUSE_ROOT
 TOOLS_DIR = MUSE_ROOT / "tools"
 DIST_DIR = MUSE_ROOT / "dist"
 PYTHON_BIN = sys.executable or "/usr/bin/python3"
+
+EXPECTED_VERSION = "1.2.0"
+TEMPLATE_INSTRUCTIONS_MAX_BYTES = 1800
+FIXED_MTIME = 1767225600
+FIXED_ZIP_DT = (2026, 1, 1, 0, 0, 0)
+
+EXPECTED_RUNTIME_WHITELIST: Tuple[str, ...] = (
+    ".claude-plugin/plugin.json",
+    "LICENSE",
+    "README.md",
+    "agents/rsi_deliverable_reviewer.md",
+    "hooks/hooks.json",
+    "install_on_muse.sh",
+    "scripts/_audit.py",
+    "scripts/_bundle.py",
+    "scripts/_classify.py",
+    "scripts/_core.py",
+    "scripts/_doc_inspect.py",
+    "scripts/_guards.py",
+    "scripts/_proposals.py",
+    "scripts/_retrospect.py",
+    "scripts/_storage_sync.py",
+    "scripts/_store.py",
+    "scripts/hook_stop.py",
+    "scripts/hook_user_prompt.py",
+    "scripts/muse_rsi_cli.py",
+    "scripts/seeds/seed_clean_episodes.json",
+    "scripts/seeds/seed_guards.json",
+    "scripts/seeds/seed_priors.json",
+    "skills/rsi-delivery-gate/SKILL.md",
+    "skills/rsi-preflight/SKILL.md",
+    "skills/rsi-retrospect/SKILL.md",
+    "skills/rsi-retrospect/references/attribution_rules.md",
+    "templates/muse_daily_schedule_prompt.md",
+    "templates/muse_project_instructions.md",
+)
+
+EXPECTED_LOCAL_SCRIPT_MODULES = frozenset(
+    {
+        "_audit",
+        "_bundle",
+        "_classify",
+        "_core",
+        "_doc_inspect",
+        "_guards",
+        "_proposals",
+        "_retrospect",
+        "_storage_sync",
+        "_store",
+        "hook_stop",
+        "hook_user_prompt",
+        "muse_rsi_cli",
+    }
+)
+
+EXECUTABLE_RUNTIME_REL_PATHS = frozenset(
+    {
+        "install_on_muse.sh",
+        *(f"scripts/{mod}.py" for mod in EXPECTED_LOCAL_SCRIPT_MODULES),
+    }
+)
+
+RUNTIME_TOP_ITEMS: Tuple[str, ...] = (
+    ".claude-plugin",
+    "LICENSE",
+    "README.md",
+    "agents",
+    "hooks",
+    "install_on_muse.sh",
+    "scripts",
+    "skills",
+    "templates",
+)
+
+PUBLIC_BANNED_CODING_TERMS: Tuple[str, ...] = (
+    "bug_pushback",
+    "edited_code_files",
+    "code_extensions",
+    "is_code_file",
+    "is_test_file",
+    "verify_cmds_after_last_edit",
+    "plan_artifact",
+    "implementation_plan.md",
+    "反假完成閘門",
+    "run_command",
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "file_change",
+    "code_action",
+    "_strip_code_comments",
+    "commandline",
+    "pytest",
+    "unittest",
+    "py_compile",
+    "go test",
+    "go build",
+    "cargo test",
+    "npm test",
+    "vitest",
+    "jest",
+    "eslint",
+    "pyproject.toml",
+    "package.json",
+    "cargo.toml",
+    "go.mod",
+    "makefile",
+    "dockerfile",
+    "tsconfig",
+    "git worktree",
+    "gitdir:",
+)
+
+
+def _runtime_mode(rel: str) -> int:
+    return 0o755 if rel in EXECUTABLE_RUNTIME_REL_PATHS else 0o644
+
+
+def _build_deterministic_runtime_zip(src_root: Path, dest_zip: Path) -> Path:
+    dest_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for rel in sorted(EXPECTED_RUNTIME_WHITELIST):
+            raw = (src_root / rel).read_bytes()
+            zinfo = zipfile.ZipInfo(filename=rel, date_time=FIXED_ZIP_DT)
+            zinfo.compress_type = zipfile.ZIP_DEFLATED
+            zinfo.create_system = 3
+            zinfo.external_attr = (stat.S_IFREG | _runtime_mode(rel)) << 16
+            zf.writestr(zinfo, raw)
+    return dest_zip
+
+
+def _build_deterministic_runtime_tgz(src_root: Path, dest_tgz: Path) -> Path:
+    dest_tgz.parent.mkdir(parents=True, exist_ok=True)
+    parent_dirs = {""}
+    for rel in EXPECTED_RUNTIME_WHITELIST:
+        parts = rel.split("/")[:-1]
+        for idx in range(1, len(parts) + 1):
+            parent_dirs.add("/".join(parts[:idx]))
+    with dest_tgz.open("wb") as raw_out:
+        with gzip.GzipFile(filename="", fileobj=raw_out, mode="wb", mtime=FIXED_MTIME, compresslevel=9) as gz_out:
+            with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                for rel_d in sorted(parent_dirs):
+                    arc_d = "muse-rsi-loop" if not rel_d else f"muse-rsi-loop/{rel_d}"
+                    ti = tarfile.TarInfo(name=arc_d)
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = 0o755
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = "root"
+                    ti.gname = "root"
+                    ti.mtime = FIXED_MTIME
+                    tf.addfile(ti)
+                for rel in sorted(EXPECTED_RUNTIME_WHITELIST):
+                    data = (src_root / rel).read_bytes()
+                    ti = tarfile.TarInfo(name=f"muse-rsi-loop/{rel}")
+                    ti.type = tarfile.REGTYPE
+                    ti.size = len(data)
+                    ti.mode = _runtime_mode(rel)
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = "root"
+                    ti.gname = "root"
+                    ti.mtime = FIXED_MTIME
+                    tf.addfile(ti, io.BytesIO(data))
+    return dest_tgz
+
+
+def _extract_version_literal(py_text: str) -> Optional[str]:
+    tree = ast.parse(py_text)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "VERSION":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "VERSION":
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    return node.value.value
+    return None
 
 
 SECRET_LEAK_PATTERNS = [
@@ -250,62 +435,159 @@ class MuseRsiAdversarialTests(unittest.TestCase):
         return env
 
     # ------------------------------------------------------------------
-    # 1. Packager & Byte-for-Byte Whitelist Compliance
+    # 1. Self-Contained Zero-Skip Whitelist Compliance & Deterministic Packaging
     # ------------------------------------------------------------------
-    @unittest.skipUnless((TOOLS_DIR / "pack_export.py").is_file(), "pack_export.py only in source workspace")
     def test_01_pack_export_and_whitelist_compliance(self) -> None:
-        tmp_dist = self.tmp_root / "dist_out"
-        tmp_repo = self.tmp_root / "repo_out"
-        res = _run_py_isolated(
-            TOOLS_DIR / "pack_export.py",
-            ["--src", str(PLUGIN_SRC), "--dist", str(tmp_dist), "--repo-dir", str(tmp_repo)],
-            env=_isolated_env(),
-        )
-        self.assertEqual(res.returncode, 0, f"pack_export.py failed:\n{res.stdout}\n{res.stderr}")
-        summary = json.loads(res.stdout)
-        self.assertTrue(summary.get("ok"), summary)
-        self.assertEqual(summary.get("violations"), [])
-        self.assertEqual(summary.get("warnings"), [])
-        self.assertEqual(summary.get("whitelist_file_count"), 22)
+        self.assertEqual(len(EXPECTED_RUNTIME_WHITELIST), 28)
 
-        out_dir = tmp_dist / "muse-rsi-loop"
-        out_zip = tmp_dist / "muse-rsi-loop.zip"
-        out_tgz = tmp_dist / "muse-rsi-loop.tar.gz"
-        self.assertTrue(out_dir.is_dir())
-        self.assertTrue((out_dir / "LICENSE").is_file())
-        self.assertTrue(out_zip.is_file())
-        self.assertTrue(out_tgz.is_file())
-        self.assertTrue((tmp_repo / "LICENSE").is_file())
-        self.assertTrue((tmp_repo / ".github" / "workflows" / "ci.yml").is_file())
-        self.assertTrue((tmp_repo / "tests" / "test_muse_rsi_adversarial.py").is_file())
+        # 1a. Walk runtime items under PLUGIN_SRC: exact 28 whitelist files, 0 symlinks, 0 bytecode, single plugin.json
+        discovered_files: set[str] = set()
+        plugin_jsons: List[str] = []
+        for top_item in RUNTIME_TOP_ITEMS:
+            top_path = PLUGIN_SRC / top_item
+            self.assertFalse(os.path.islink(top_path), f"Symlink runtime top item: {top_path}")
+            self.assertTrue(top_path.exists(), f"Missing runtime top item: {top_item}")
+            if top_path.is_file():
+                discovered_files.add(top_item)
+                continue
+            for root_str, dirnames, filenames in os.walk(top_path, topdown=True, followlinks=False):
+                root_path = Path(root_str)
+                for dname in sorted(dirnames):
+                    dp = root_path / dname
+                    self.assertFalse(os.path.islink(dp), f"Symlink dir found: {dp}")
+                    self.assertNotEqual(dname, "__pycache__", f"__pycache__ found: {dp}")
+                    self.assertNotEqual(dname, ".git", f".git found inside runtime dir: {dp}")
+                for fname in sorted(filenames):
+                    fp = root_path / fname
+                    self.assertFalse(os.path.islink(fp), f"Symlink file found: {fp}")
+                    self.assertFalse(fname.endswith((".pyc", ".pyo")), f"Bytecode found: {fp}")
+                    rel = fp.relative_to(PLUGIN_SRC).as_posix()
+                    discovered_files.add(rel)
+                    if fname == "plugin.json":
+                        plugin_jsons.append(rel)
 
-        # Independent check: 0 symlinks, 0 .pyc, single .claude-plugin/plugin.json, 0 local-URI literals
-        file_uri_prefix = "file:" + "//"
-        plugin_jsons = []
-        for root, dirs, files in os.walk(out_dir, followlinks=False):
-            for d in dirs:
-                dp = Path(root) / d
-                self.assertFalse(dp.is_symlink(), f"Symlink dir found: {dp}")
-                self.assertNotEqual(d, "__pycache__")
-            for f in files:
-                fp = Path(root) / f
-                self.assertFalse(fp.is_symlink(), f"Symlink file found: {fp}")
-                self.assertFalse(f.endswith((".pyc", ".pyo")), f"Bytecode found: {fp}")
-                if f == "plugin.json":
-                    plugin_jsons.append(fp.relative_to(out_dir).as_posix())
-                txt = fp.read_text(encoding="utf-8", errors="ignore")
-                self.assertNotIn(file_uri_prefix, txt, f"{file_uri_prefix} found in {fp}")
+        self.assertEqual(discovered_files, set(EXPECTED_RUNTIME_WHITELIST))
         self.assertEqual(plugin_jsons, [".claude-plugin/plugin.json"])
 
-        # Reproducibility check: second build to another dir yields identical zip/dir bytes
-        tmp_dist2 = self.tmp_root / "dist_out2"
-        res2 = _run_py_isolated(
-            TOOLS_DIR / "pack_export.py",
-            ["--src", str(PLUGIN_SRC), "--dist", str(tmp_dist2)],
-            env=_isolated_env(),
+        # 1b. Version parity (1.2.0) and template size cap (<= 1800 bytes)
+        manifest_doc = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest_doc.get("version"), EXPECTED_VERSION)
+        core_text = (PLUGIN_SRC / "scripts" / "_core.py").read_text(encoding="utf-8")
+        self.assertEqual(_extract_version_literal(core_text), EXPECTED_VERSION)
+        tmpl_bytes = (PLUGIN_SRC / "templates" / "muse_project_instructions.md").read_bytes()
+        self.assertLessEqual(len(tmpl_bytes), TEMPLATE_INSTRUCTIONS_MAX_BYTES)
+
+        # 1c. AST import audit on all 13 runtime scripts/*.py (100% stdlib + local siblings, zero network modules)
+        stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+        allowed_local = EXPECTED_LOCAL_SCRIPT_MODULES
+        banned_net_mods = frozenset(
+            {
+                "urllib." + "request",
+                "http." + "client",
+                "socket",
+                "ftplib",
+                "smtplib",
+                "poplib",
+                "imaplib",
+                "telnetlib",
+                "xmlrpc",
+            }
         )
-        self.assertEqual(res2.returncode, 0)
-        self.assertEqual(out_zip.read_bytes(), (tmp_dist2 / "muse-rsi-loop.zip").read_bytes())
+        banned_net_roots = frozenset({"socket", "ftplib", "smtplib", "poplib", "imaplib", "telnetlib", "xmlrpc"})
+
+        script_rels = sorted(r for r in EXPECTED_RUNTIME_WHITELIST if r.startswith("scripts/") and r.endswith(".py"))
+        self.assertEqual(len(script_rels), 13)
+        for rel in script_rels:
+            src_text = (PLUGIN_SRC / rel).read_text(encoding="utf-8")
+            tree = ast.parse(src_text, filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        full = alias.name
+                        root_mod = full.split(".")[0]
+                        self.assertNotIn(full, banned_net_mods, f"Network module {full} in {rel}")
+                        self.assertNotIn(root_mod, banned_net_roots, f"Network module {full} in {rel}")
+                        self.assertTrue(
+                            root_mod in stdlib_names or root_mod in allowed_local,
+                            f"Disallowed non-stdlib import {full!r} in {rel}",
+                        )
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level and node.level > 0:
+                        continue
+                    mod = node.module or ""
+                    root_mod = mod.split(".")[0] if mod else ""
+                    self.assertNotIn(mod, banned_net_mods, f"Network module {mod} in {rel}")
+                    self.assertNotIn(root_mod, banned_net_roots, f"Network module {mod} in {rel}")
+                    if mod == "urllib":
+                        self.assertFalse(
+                            any(a.name == "request" for a in node.names),
+                            f"Disallowed network import {mod} -> request in {rel}",
+                        )
+                    if mod == "http":
+                        self.assertFalse(
+                            any(a.name == "client" for a in node.names),
+                            f"Disallowed network import {mod} -> client in {rel}",
+                        )
+                    if root_mod:
+                        self.assertTrue(
+                            root_mod in stdlib_names or root_mod in allowed_local,
+                            f"Disallowed non-stdlib import {mod!r} in {rel}",
+                        )
+
+        # 1d. Scan all 28 runtime files for forbidden URI / network calls / coding-assistant terms & syntax
+        file_uri_prefix = "file:" + "//"
+        banned_net_patterns = (
+            "urllib." + "request." + "urlopen",
+            "http." + "client",
+            "socket." + "connect",
+            "cu" + "rl ",
+            "wg" + "et ",
+        )
+        for rel in EXPECTED_RUNTIME_WHITELIST:
+            fp = PLUGIN_SRC / rel
+            txt = fp.read_text(encoding="utf-8", errors="strict")
+            low = txt.lower()
+            self.assertNotIn(file_uri_prefix, low, f"{file_uri_prefix} found in {rel}")
+            for pat in banned_net_patterns:
+                self.assertNotIn(pat, low, f"Network pattern {pat!r} found in {rel}")
+            for term in PUBLIC_BANNED_CODING_TERMS:
+                self.assertNotIn(term, low, f"Coding term {term!r} found in {rel}")
+            if rel.endswith(".json"):
+                json.loads(txt)
+            elif rel.endswith(".sh"):
+                sh_chk = subprocess.run(["sh", "-n", str(fp)], capture_output=True, text=True)
+                self.assertEqual(sh_chk.returncode, 0, sh_chk.stderr)
+
+        # 1e. Deterministic .zip and .tar.gz packaging & byte-for-byte reproducibility (pure stdlib)
+        arch1 = self.tmp_root / "arch1"
+        arch2 = self.tmp_root / "arch2"
+        zip1 = _build_deterministic_runtime_zip(PLUGIN_SRC, arch1 / "muse-rsi-loop.zip")
+        zip2 = _build_deterministic_runtime_zip(PLUGIN_SRC, arch2 / "muse-rsi-loop.zip")
+        tgz1 = _build_deterministic_runtime_tgz(PLUGIN_SRC, arch1 / "muse-rsi-loop.tar.gz")
+        tgz2 = _build_deterministic_runtime_tgz(PLUGIN_SRC, arch2 / "muse-rsi-loop.tar.gz")
+
+        self.assertEqual(zip1.read_bytes(), zip2.read_bytes(), "Deterministic .zip bytes differed across builds")
+        self.assertEqual(tgz1.read_bytes(), tgz2.read_bytes(), "Deterministic .tar.gz bytes differed across builds")
+
+        with zipfile.ZipFile(zip1, "r") as zf:
+            self.assertEqual(sorted(zf.namelist()), sorted(EXPECTED_RUNTIME_WHITELIST))
+            for info in zf.infolist():
+                mode_type = (info.external_attr >> 16) & 0o170000
+                self.assertNotEqual(mode_type, stat.S_IFLNK)
+                self.assertEqual(zf.read(info.filename), (PLUGIN_SRC / info.filename).read_bytes())
+
+        with tarfile.open(tgz1, "r:gz") as tf:
+            file_members = [m for m in tf.getmembers() if m.isfile()]
+            for m in tf.getmembers():
+                self.assertFalse(m.issym() or m.islnk(), f"Symlink in tar.gz: {m.name}")
+            self.assertEqual(
+                sorted(m.name for m in file_members),
+                sorted(f"muse-rsi-loop/{rel}" for rel in EXPECTED_RUNTIME_WHITELIST),
+            )
+            for rel in EXPECTED_RUNTIME_WHITELIST:
+                fh = tf.extractfile(f"muse-rsi-loop/{rel}")
+                self.assertIsNotNone(fh)
+                self.assertEqual(fh.read(), (PLUGIN_SRC / rel).read_bytes())
 
     # ------------------------------------------------------------------
     # 2. Zero-Step <5ms Auto-Bootstrap from Relative SKILL Path
@@ -335,12 +617,13 @@ class MuseRsiAdversarialTests(unittest.TestCase):
         engine_cli = self.home_dir / ".muse-rsi" / "engine" / "scripts" / "muse_rsi_cli.py"
         self.assertTrue(engine_cli.is_file(), "Zero-step auto-bootstrap did not deploy ~/.muse-rsi/engine/")
 
-        # Measure warm bootstrap check (<5ms in-process)
+        # Measure warm bootstrap check (<5ms natively without pre-importing extra modules)
         probe = _run_inline_isolated(
             "import time, _core as C\n"
             "t0 = time.perf_counter()\n"
-            "C.ensure_engine_bootstrapped()\n"
+            "out = C.ensure_engine_bootstrapped()\n"
             "ms = (time.perf_counter() - t0) * 1000.0\n"
+            "assert out.get('cached') is True, out\n"
             "print(f'BOOTSTRAP_MS={ms:.3f}')\n",
             scripts_dir=unpacked / "scripts",
             env=env,
@@ -409,7 +692,7 @@ class MuseRsiAdversarialTests(unittest.TestCase):
             shutil.rmtree(data_dir)
         self.assertFalse(data_dir.exists())
 
-        # Measure restore latency (<3ms in-process) and confirm all 4 artifacts restored!
+        # Measure restore latency (<3ms natively without pre-importing _storage_sync) and confirm all 4 artifacts restored!
         restore_probe = _run_inline_isolated(
             "import time, _core as C\n"
             "t0 = time.perf_counter()\n"
@@ -1107,44 +1390,11 @@ class MuseRsiAdversarialTests(unittest.TestCase):
         self.assertIn("REDACT_9_OK=1", probe_red.stdout)
 
     # ------------------------------------------------------------------
-    # 10. Blank-Directory E2E Simulation of Unzipped dist/muse-rsi-loop.zip
+    # 10. Blank-Directory E2E Simulation of Freshly Packaged Runtime ZIP (M1)
     # ------------------------------------------------------------------
     def test_10_blank_directory_unzipped_dist_e2e_simulation(self) -> None:
-        dist_zip = DIST_DIR / "muse-rsi-loop.zip"
-        if not dist_zip.is_file():
-            if (TOOLS_DIR / "pack_export.py").is_file():
-                # Build into temp dist if repo dist isn't built yet
-                tmp_dist = self.tmp_root / "e2e_dist"
-                r_b = _run_py_isolated(TOOLS_DIR / "pack_export.py", ["--src", str(PLUGIN_SRC), "--dist", str(tmp_dist)])
-                self.assertEqual(r_b.returncode, 0, r_b.stderr)
-                dist_zip = tmp_dist / "muse-rsi-loop.zip"
-            else:
-                # Repo-root CI layout: bundle runtime items directly into a temp zip
-                dist_zip = self.tmp_root / "ci_runtime.zip"
-                runtime_items = (
-                    ".claude-plugin",
-                    "LICENSE",
-                    "README.md",
-                    "agents",
-                    "hooks",
-                    "install_on_muse.sh",
-                    "scripts",
-                    "skills",
-                    "templates",
-                )
-                with zipfile.ZipFile(dist_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    for item in runtime_items:
-                        p = PLUGIN_SRC / item
-                        if p.is_file():
-                            zf.write(p, arcname=item)
-                        elif p.is_dir():
-                            for root_s, dirs, files in os.walk(p, followlinks=False):
-                                dirs[:] = [d for d in sorted(dirs) if d != "__pycache__"]
-                                for fn in sorted(files):
-                                    if fn.endswith((".pyc", ".pyo")):
-                                        continue
-                                    fp = Path(root_s) / fn
-                                    zf.write(fp, arcname=fp.relative_to(PLUGIN_SRC).as_posix())
+        # Always build a fresh temp zip from PLUGIN_SRC's 28 runtime whitelist files (never reuse stale dist/ zip)
+        dist_zip = _build_deterministic_runtime_zip(PLUGIN_SRC, self.tmp_root / "fresh_runtime.zip")
 
         # Mode A: Zero-step skill call in blank dir
         blank_a = self.tmp_root / "blank_a"

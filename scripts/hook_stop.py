@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
-"""Stop hook entrypoint for muse-rsi-loop (2nd-Stop deadlock breaker, fail-open)."""
+"""Stop hook entrypoint for muse-rsi-loop v1.2.0 (2nd-Stop deadlock breaker, fail-open)."""
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 
 sys.dont_write_bytecode = True
 
-import json
-from pathlib import Path
+_SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
-
-import _core as C
+import _classify as CL
 import _retrospect as R
 
 
 def main() -> int:
     try:
         raw_stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
-        payload = C.extract_hook_payload(raw_stdin)
+        payload = CL.extract_hook_payload(raw_stdin)
         res = R.run_stop_or_log(
             session_id=payload["session_id"],
             turn_id=payload["turn_id"],

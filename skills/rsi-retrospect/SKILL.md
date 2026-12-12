@@ -17,18 +17,20 @@ python3 -B "$CLI" retrospect --cwd "$(pwd)" --json
 
 ## 記憶檢視、治理與遷移指令
 
-- 查看系統健康、經驗卡統計與雙重自檢：
+- 查看系統健康、經驗卡統計、版本遷移與雙重自檢：
   - `python3 -B "$CLI" govern status --cwd "$(pwd)" --json`
-  - `python3 -B "$CLI" govern audit --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern audit [--auto-migrate] --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern migrate --cwd "$(pwd)" --json`
   - `python3 -B "$CLI" govern selftest --json`
 - 新增指定維度經驗卡（`PREF` 偏好／`FACT` 事實／`TOPIC` 專題；五大標準交付類型為 `presentation`、`research_report`、`visual_dashboard`、`scheduled_tracking`、`daily_proposal`）：
   `python3 -B "$CLI" govern add --dimension <PREF|FACT|TOPIC> --title "<標題>" --rule "<規則>" [--topic-tags tag1,tag2] [--deliverable-types presentation,research_report] [--keywords kw1,kw2]`
 - 註冊自訂專題分類與關鍵詞（擴充開工召回字詞庫）：
   `python3 -B "$CLI" govern add-topic --tag "<專題代號>" --keywords "<詞1,詞2>" --cwd "$(pwd)" --json`
-- 檢視與審批半自動演化提案（護欄草稿、重複卡合併、90 天未用汰換）：
+- 檢視與審批半自動演化提案（護欄草稿、重複卡合併、90 天未用汰換）及誤攔監測：
   - `python3 -B "$CLI" govern proposals --cwd "$(pwd)" --json`
   - `python3 -B "$CLI" govern approve-proposal --id "<提案ID>" --cwd "$(pwd)" --json`
-  - `python3 -B "$CLI" govern reject-proposal --id "<提案ID>" --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern reject-proposal --id "<提案ID>" [--reason "<退回原因>"] --cwd "$(pwd)" --json`
+  - `python3 -B "$CLI" govern report-false-block --rule-id "<規則ID>" [--note "<說明>"] --cwd "$(pwd)" --json`
 - 停用過時經驗卡或撤銷誤計回饋：
   - `python3 -B "$CLI" govern retire --id "<card_id>" --cwd "$(pwd)" --json`
   - `python3 -B "$CLI" govern undo-feedback [--session-id "<會話ID>"] [--episode-id "<回合ID>"] --cwd "$(pwd)" --json`

@@ -1,4 +1,4 @@
-"""3D Non-Development Experience Store (PREF / FACT / TOPIC) for muse-rsi-loop v1.1.0.
+"""3D Non-Development Experience Store (PREF / FACT / TOPIC) for muse-rsi-loop v1.2.0.
 
 Features:
 - 3 strictly non-development dimensions: PREF (always non_guardable=True),
@@ -15,7 +15,10 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Collection, Dict, List, Optional, Sequence, Set, Tuple
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 import _core as C
 
@@ -65,10 +68,14 @@ _ZH_SPLIT_RE = re.compile(
 )
 
 
+_SYN_CACHE: Optional[Tuple[Dict[str, Tuple[str, ...]], Dict[str, str], Tuple[str, ...]]] = None
+
+
 def _build_synonym_maps() -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, str]]:
+    import _classify as CL
     term_to_group: Dict[str, Tuple[str, ...]] = {}
     term_to_canon: Dict[str, str] = {}
-    for group in C.SYNONYM_GROUPS:
+    for group in CL.SYNONYM_GROUPS:
         low_grp = tuple(str(t).strip().lower() for t in group if str(t).strip())
         if not low_grp:
             continue
@@ -81,7 +88,13 @@ def _build_synonym_maps() -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, str]]:
     return term_to_group, term_to_canon
 
 
-_SYN_TERM_TO_GROUP, _SYN_TERM_TO_CANON = _build_synonym_maps()
+def _get_synonym_maps() -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, str], Tuple[str, ...]]:
+    global _SYN_CACHE
+    if _SYN_CACHE is None:
+        term_to_group, term_to_canon = _build_synonym_maps()
+        ordered = tuple(sorted(term_to_canon.keys(), key=len, reverse=True))
+        _SYN_CACHE = (term_to_group, term_to_canon, ordered)
+    return _SYN_CACHE
 
 
 def db_path() -> Path:
@@ -332,12 +345,13 @@ def _extract_feature_tokens(text: str, *, expand_synonyms: bool = True) -> Set[s
     if not low.strip():
         return set()
     feats: Set[str] = set()
+    _, term_to_canon, _ = _get_synonym_maps() if expand_synonyms else ({}, {}, ())
 
     for tok in _ASCII_WORD_RE.findall(low):
         if len(tok) >= 2 and tok not in _EN_STOPWORDS:
             feats.add(tok)
-            if expand_synonyms and tok in _SYN_TERM_TO_CANON:
-                feats.add(_SYN_TERM_TO_CANON[tok])
+            if expand_synonyms and tok in term_to_canon:
+                feats.add(term_to_canon[tok])
 
     for run in _CJK_RUN_RE.findall(low):
         if len(run) == 1:
@@ -348,7 +362,7 @@ def _extract_feature_tokens(text: str, *, expand_synonyms: bool = True) -> Set[s
                 feats.add(bg)
 
     if expand_synonyms:
-        for term, canon in _SYN_TERM_TO_CANON.items():
+        for term, canon in term_to_canon.items():
             if _term_in_text(term, low):
                 feats.add(canon)
 
@@ -357,8 +371,9 @@ def _extract_feature_tokens(text: str, *, expand_synonyms: bool = True) -> Set[s
 
 def _expand_intent_terms(intent_text: str) -> Tuple[str, Set[str], Set[str]]:
     low = (intent_text or "").lower()
+    term_to_group, _, _ = _get_synonym_maps()
     expanded_terms: Set[str] = set()
-    for term, grp in _SYN_TERM_TO_GROUP.items():
+    for term, grp in term_to_group.items():
         if _term_in_text(term, low):
             expanded_terms.update(grp)
     intent_feats = _extract_feature_tokens(low, expand_synonyms=True)
@@ -371,7 +386,8 @@ def extract_salient_keywords(
     bucket: str = "",
 ) -> List[str]:
     """Extract up to 12 salient domain/style keywords (lexicon + CJK terms + Latin tokens + tags/bucket)."""
-    clean = C.redact_secrets(C.strip_untrusted_content(text or ""))
+    import _classify as CL
+    clean = C.redact_secrets(CL.strip_untrusted_content(text or ""))
     low = clean.lower()
 
     candidates: List[str] = []
@@ -392,7 +408,7 @@ def extract_salient_keywords(
         _add(tag)
 
     # 1. Domain/style synonym lexicon matches (keep actual matched terms first)
-    for group in C.SYNONYM_GROUPS:
+    for group in CL.SYNONYM_GROUPS:
         for term in group:
             t_low = term.lower()
             if _term_in_text(t_low, low):
@@ -449,6 +465,7 @@ def compute_text_relevance(intent_text: str, card: Dict[str, Any]) -> Tuple[floa
     if not low_intent.strip():
         return 0.0, 0
 
+    term_to_group, _, _ = _get_synonym_maps()
     hit_keys: Set[str] = set()
     for raw_kw in (card.get("keywords") or []):
         kw = str(raw_kw or "").strip().lower()
@@ -456,8 +473,8 @@ def compute_text_relevance(intent_text: str, card: Dict[str, Any]) -> Tuple[floa
             continue
         if _term_in_text(kw, low_intent) or kw in expanded_terms:
             hit_keys.add(kw)
-        elif kw in _SYN_TERM_TO_GROUP:
-            if any(syn in expanded_terms or _term_in_text(syn, low_intent) for syn in _SYN_TERM_TO_GROUP[kw]):
+        elif kw in term_to_group:
+            if any(syn in expanded_terms or _term_in_text(syn, low_intent) for syn in term_to_group[kw]):
                 hit_keys.add(kw)
 
     title_raw = str(card.get("title") or "").strip()
@@ -498,6 +515,7 @@ def compute_text_relevance(intent_text: str, card: Dict[str, Any]) -> Tuple[floa
 
 
 def _card_similarity_features(card: Dict[str, Any]) -> Tuple[Set[str], Set[str]]:
+    _, term_to_canon, ordered_syns = _get_synonym_maps()
     title_raw = str(card.get("title") or "").strip()
     title_part = "" if title_raw in _BOILERPLATE_PROBATION_TITLES else title_raw
     rule_part = str(card.get("rule") or "").strip()
@@ -505,12 +523,10 @@ def _card_similarity_features(card: Dict[str, Any]) -> Tuple[Set[str], Set[str]]
 
     text_blob = f"{title_part} {rule_part}".strip().lower()
     feats: Set[str] = set()
-    # Canonicalize synonym phrases before CJK bigramming so synonymous phrases align cleanly
-    ordered_syns = sorted(_SYN_TERM_TO_CANON.keys(), key=len, reverse=True)
     rem_blob = text_blob
     for term in ordered_syns:
         if _term_in_text(term, rem_blob):
-            feats.add(_SYN_TERM_TO_CANON[term])
+            feats.add(term_to_canon[term])
             if re.match(r"^[a-z0-9_.-]+$", term) and len(term) <= 6:
                 rem_blob = re.sub(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])", " ", rem_blob)
             else:
@@ -518,7 +534,7 @@ def _card_similarity_features(card: Dict[str, Any]) -> Tuple[Set[str], Set[str]]
 
     for tok in _ASCII_WORD_RE.findall(rem_blob):
         if len(tok) >= 2 and tok not in _EN_STOPWORDS:
-            feats.add(_SYN_TERM_TO_CANON.get(tok, tok))
+            feats.add(term_to_canon.get(tok, tok))
     for run in _CJK_RUN_RE.findall(rem_blob):
         for part in _ZH_SPLIT_RE.split(run):
             if not part or part in _ZH_STOPWORDS:
@@ -533,10 +549,10 @@ def _card_similarity_features(card: Dict[str, Any]) -> Tuple[Set[str], Set[str]]
 
     kw_feats: Set[str] = set()
     for kw in kw_list:
-        kw_feats.add(_SYN_TERM_TO_CANON.get(kw, kw))
+        kw_feats.add(term_to_canon.get(kw, kw))
     for skw in extract_salient_keywords(text_blob):
         sl = skw.lower()
-        kw_feats.add(_SYN_TERM_TO_CANON.get(sl, sl))
+        kw_feats.add(term_to_canon.get(sl, sl))
     feats |= kw_feats
     return feats, kw_feats
 
@@ -559,6 +575,54 @@ def compute_card_similarity(card_a: Dict[str, Any], card_b: Dict[str, Any]) -> f
     return round(min(1.0, max(0.0, sim)), 4)
 
 
+def explain_card_similarity(card_a: Dict[str, Any], card_b: Dict[str, Any]) -> Dict[str, Any]:
+    """Return similarity score plus human-readable shared keywords and bigram sample."""
+    _, term_to_canon, _ = _get_synonym_maps()
+    feats_a, kw_a = _card_similarity_features(card_a)
+    feats_b, kw_b = _card_similarity_features(card_b)
+
+    all_a = feats_a | kw_a
+    all_b = feats_b | kw_b
+    if not all_a or not all_b:
+        score = 0.0
+    elif all_a == all_b:
+        score = 1.0
+    else:
+        feat_j = len(feats_a & feats_b) / max(1, len(feats_a | feats_b))
+        kw_j = len(kw_a & kw_b) / max(1, len(kw_a | kw_b)) if (kw_a or kw_b) else feat_j
+        score = round(min(1.0, max(0.0, 0.45 * feat_j + 0.55 * kw_j)), 4)
+
+    def _lbl(feat: str) -> str:
+        return feat[6:-2] if feat.startswith("__syn_") and feat.endswith("__") else feat
+
+    raw_a = [str(k).strip() for k in (card_a.get("keywords") or []) if str(k).strip()]
+    raw_b = [str(k).strip() for k in (card_b.get("keywords") or []) if str(k).strip()]
+    canon_b = {term_to_canon.get(k.lower(), k.lower()) for k in raw_b}
+    shared_kws: List[str] = []
+    seen_sk: Set[str] = set()
+    for kw in raw_a:
+        ck = term_to_canon.get(kw.lower(), kw.lower())
+        if ck in canon_b and ck not in seen_sk:
+            seen_sk.add(ck)
+            shared_kws.append(kw)
+    for feat in sorted(kw_a & kw_b):
+        lbl = _lbl(feat)
+        if feat not in seen_sk and lbl.lower() not in seen_sk:
+            seen_sk.add(feat)
+            seen_sk.add(lbl.lower())
+            shared_kws.append(lbl)
+
+    shared_bg = sorted(_lbl(f) for f in ((feats_a & feats_b) - (kw_a & kw_b)))
+    if not shared_bg:
+        shared_bg = sorted(_lbl(f) for f in (feats_a & feats_b))
+
+    return {
+        "score": score,
+        "shared_keywords": shared_kws[:10],
+        "shared_bigrams_sample": shared_bg[:8],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Relevance-First Query & Stratified Selection
 # ---------------------------------------------------------------------------
@@ -576,9 +640,10 @@ def query_priors(
     payload_cwd: str = "",
 ) -> List[Dict[str, Any]]:
     """Recall top-K relevant non-dev cards with progressive seed decay and stratified slot selection."""
+    import _classify as CL
     norm_bucket = C.normalize_bucket(bucket, allow_empty=True)
-    eff_bucket = norm_bucket or C.classify_deliverable_bucket(intent_text)
-    eff_tags = set(topic_tags if topic_tags is not None else C.extract_topic_tags(intent_text))
+    eff_bucket = norm_bucket or CL.classify_deliverable_bucket(intent_text)
+    eff_tags = set(topic_tags if topic_tags is not None else CL.extract_topic_tags(intent_text))
     excl = set(exclude_ids or set())
     already = set(already_injected or set())
     k = max(1, int(top_k or 3))
@@ -867,8 +932,9 @@ def add_card(
     })
 
     if dim == "TOPIC" and clean_tags and clean_kws:
+        import _classify as CL
         for tag in clean_tags:
-            C.register_custom_topic(tag, clean_kws)
+            CL.register_custom_topic(tag, clean_kws)
 
     with C.file_lock():
         db = load_db(payload_cwd)
@@ -894,7 +960,8 @@ def create_probation_card_from_feedback(
     payload_cwd: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Create or merge an auto_probation card using salient keywords and similarity deduplication."""
-    clean_note = C.redact_secrets(C.strip_untrusted_content(note))
+    import _classify as CL
+    clean_note = C.redact_secrets(CL.strip_untrusted_content(note))
     if not clean_note:
         return None
 
@@ -990,7 +1057,7 @@ def create_probation_card_from_feedback(
 
             if dim == "TOPIC" and tags and extracted_kws:
                 for tag in tags:
-                    C.register_custom_topic(tag, extracted_kws)
+                    CL.register_custom_topic(tag, extracted_kws)
 
             save_db(db)
             return dict(best_card)

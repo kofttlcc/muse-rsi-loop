@@ -24,10 +24,85 @@ jobs:
           python3 -V
           sh -n install_on_muse.sh
 
-      - name: Run offline unit and migration tests
+      - name: Run offline unit and migration tests (zero skipped)
         run: |
+          set -eu
+          TMP_TEST_LOG="$(mktemp)"
+          trap 'rm -f "$TMP_TEST_LOG"' EXIT
+          set +e
           env -i PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 LANG=C.UTF-8 \
-            python3 -I -B -m unittest discover -s tests -v
+            python3 -I -B -m unittest discover -s tests -v >"$TMP_TEST_LOG" 2>&1
+          TEST_RC=$?
+          set -e
+          cat "$TMP_TEST_LOG"
+          if [ "$TEST_RC" -ne 0 ]; then
+            exit "$TEST_RC"
+          fi
+          if grep -q "skipped=" "$TMP_TEST_LOG"; then
+            echo "ERROR: Skipped tests detected in unittest output (zero-skip policy enforced)." >&2
+            exit 1
+          fi
+          if ! grep -Eq "^Ran [1-9][0-9]* tests? in " "$TMP_TEST_LOG"; then
+            echo "ERROR: Zero tests were discovered or executed." >&2
+            exit 1
+          fi
+
+      - name: CLI latency benchmark (govern status and preflight, 5 runs median)
+        run: |
+          set -eu
+          TMP_BENCH_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_BENCH_DIR"' EXIT
+          mkdir -p "$TMP_BENCH_DIR/home" "$TMP_BENCH_DIR/persist" "$TMP_BENCH_DIR/data" "$TMP_BENCH_DIR/engine" "$TMP_BENCH_DIR/work"
+          env -i \
+            PATH=/usr/local/bin:/usr/bin:/bin \
+            LC_ALL=C.UTF-8 \
+            LANG=C.UTF-8 \
+            HOME="$TMP_BENCH_DIR/home" \
+            MUSE_PERSISTENT_ROOT="$TMP_BENCH_DIR/persist" \
+            MUSE_RSI_DATA_DIR="$TMP_BENCH_DIR/data" \
+            MUSE_RSI_ENGINE_DIR="$TMP_BENCH_DIR/engine" \
+            python3 -I -B scripts/muse_rsi_cli.py init \
+              --cwd "$TMP_BENCH_DIR/work" \
+              --persistent-root "$TMP_BENCH_DIR/persist" \
+              --json >/dev/null
+          env -i \
+            PATH=/usr/local/bin:/usr/bin:/bin \
+            LC_ALL=C.UTF-8 \
+            LANG=C.UTF-8 \
+            HOME="$TMP_BENCH_DIR/home" \
+            MUSE_PERSISTENT_ROOT="$TMP_BENCH_DIR/persist" \
+            MUSE_RSI_DATA_DIR="$TMP_BENCH_DIR/data" \
+            MUSE_RSI_ENGINE_DIR="$TMP_BENCH_DIR/engine" \
+            python3 -I -B - "$TMP_BENCH_DIR/work" <<'PY'
+          import json
+          import statistics
+          import subprocess
+          import sys
+          import time
+
+          work_dir = sys.argv[1]
+          benchmarks = {
+              "govern_status": ["python3", "-I", "-B", "scripts/muse_rsi_cli.py", "govern", "status", "--cwd", work_dir, "--json"],
+              "preflight": ["python3", "-I", "-B", "scripts/muse_rsi_cli.py", "preflight", "--cwd", work_dir, "--prompt", "請整理一份本季產品策略簡報", "--json"],
+          }
+          report = {"runs": 5, "local_target_ms": 150.0, "ci_ceiling_ms": 300.0, "results": {}}
+          for name, cmd in benchmarks.items():
+              samples = []
+              for _ in range(5):
+                  t0 = time.perf_counter()
+                  proc = subprocess.run(cmd, capture_output=True, text=True)
+                  elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                  if proc.returncode != 0:
+                      raise SystemExit(f"Benchmark {name} failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+                  samples.append(elapsed_ms)
+              report["results"][name] = {
+                  "samples_ms": samples,
+                  "median_ms": round(statistics.median(samples), 2),
+                  "min_ms": min(samples),
+                  "max_ms": max(samples),
+              }
+          print(json.dumps(report, ensure_ascii=False, indent=2))
+          PY
 
       - name: Blank-directory E2E init, audit, and selftest
         run: |
