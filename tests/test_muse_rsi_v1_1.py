@@ -939,20 +939,26 @@ class MuseRsiV11Tests(unittest.TestCase):
         self.assertTrue(stamp.get("sandbox_skipped_host_targets"))
         self.assertFalse((self.home_dir / ".config" / "muse" / "skills").exists())
 
-        # 5c. Ancestor .muse-rsi/snapshot.json discovery inside /tmp/<sandbox>/...
+        # 5c. Genuine VM reset ancestor .muse-rsi/snapshot.json discovery (WITHOUT MUSE_RSI_DATA_DIR per S1)
         anc_root = self.tmp_root / "anc_proj"
         deep_cwd = anc_root / "a" / "b"
         deep_cwd.mkdir(parents=True)
         (anc_root / ".muse-rsi").mkdir(mode=0o700)
         shutil.copy2(self.persist_dir / ".muse-rsi" / "snapshot.json", anc_root / ".muse-rsi" / "snapshot.json")
 
-        # Wipe data_dir & remove config.json; run without MUSE_PERSISTENT_ROOT from deep_cwd
-        shutil.rmtree(self.data_dir)
-        self.data_dir.mkdir()
+        # Wipe VM default ~/.muse-rsi/data and run WITHOUT MUSE_RSI_DATA_DIR / MUSE_PERSISTENT_ROOT from deep_cwd
+        vm_data_dir = self.home_dir / ".muse-rsi" / "data"
+        shutil.rmtree(vm_data_dir, ignore_errors=True)
+        env_vm_reset = _isolated_env(
+            {
+                "HOME": str(self.home_dir),
+                "MUSE_RSI_ENGINE_DIR": str(self.engine_dir),
+            }
+        )
         r_anc = _run_py_isolated(
             CLI_SCRIPT,
             ["govern", "list", "--cwd", str(deep_cwd), "--json"],
-            env=env_no_pers,
+            env=env_vm_reset,
         )
         self.assertEqual(r_anc.returncode, 0, r_anc.stderr)
         self.assertIn("根目錄鎖定", r_anc.stdout)
@@ -1661,7 +1667,7 @@ class MuseRsiV11Tests(unittest.TestCase):
         # Version parity & template size cap & LICENSE
         self.assertTrue((PLUGIN_SRC / "LICENSE").is_file())
         manifest = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest.get("version"), "1.2.0")
+        self.assertEqual(manifest.get("version"), "1.2.1")
         tmpl_bytes = (PLUGIN_SRC / "templates" / "muse_project_instructions.md").read_bytes()
         self.assertLessEqual(len(tmpl_bytes), 1800)
 
@@ -1772,7 +1778,7 @@ class MuseRsiV11Tests(unittest.TestCase):
         for sname in ("rsi-preflight", "rsi-delivery-gate", "rsi-retrospect"):
             s_stamp = inst_home / ".config" / "muse" / "skills" / sname / ".muse_rsi_skill_stamp.json"
             self.assertTrue(s_stamp.is_file(), f"Missing stamp: {s_stamp}")
-            self.assertEqual(json.loads(s_stamp.read_text(encoding="utf-8"))["version"], "1.2.0")
+            self.assertEqual(json.loads(s_stamp.read_text(encoding="utf-8"))["version"], "1.2.1")
 
         # With --auto-approve: approve IS called
         muse_log.unlink()

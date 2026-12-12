@@ -375,24 +375,57 @@ class MuseRsiV12Tests(unittest.TestCase):
         self.assertEqual(r_aud_b_ok.returncode, 0, r_aud_b_ok.stdout)
         self.assertTrue(json.loads(r_aud_b_ok.stdout).get("healthy"))
 
-        # Tampered explicit schema_version == 1 on config.json MUST fail BOTH audit AND audit --auto-migrate!
+        # S5 + C3: schema_version == 1 + missing skill_deploy_stamp.json MUST fail default read-only audit (untouched),
+        # and BE migrated cleanly by explicit govern audit --auto-migrate (sandbox-safe!).
         cfg_p = data_b / "config.json"
-        cfg_bad = json.loads(cfg_p.read_text(encoding="utf-8"))
-        cfg_bad["schema_version"] = 1
-        cfg_p.write_text(json.dumps(cfg_bad, ensure_ascii=False), encoding="utf-8")
+        stamp_p = data_b / "skill_deploy_stamp.json"
+        cfg_v1 = json.loads(cfg_p.read_text(encoding="utf-8"))
+        cfg_v1["schema_version"] = 1
+        cfg_p.write_text(json.dumps(cfg_v1, ensure_ascii=False), encoding="utf-8")
+        if stamp_p.exists():
+            stamp_p.unlink()
 
-        r_tamp1 = _run_py_isolated(CLI_SCRIPT, ["govern", "audit", "--cwd", str(ws_b), "--json"], env=env_b)
-        self.assertEqual(r_tamp1.returncode, 1, r_tamp1.stdout)
-        self.assertFalse(json.loads(r_tamp1.stdout).get("healthy"))
+        r_ro_v1 = _run_py_isolated(CLI_SCRIPT, ["govern", "audit", "--cwd", str(ws_b), "--json"], env=env_b)
+        self.assertEqual(r_ro_v1.returncode, 1, r_ro_v1.stdout)
+        self.assertFalse(json.loads(r_ro_v1.stdout).get("healthy"))
+        self.assertEqual(json.loads(cfg_p.read_text(encoding="utf-8")).get("schema_version"), 1)
+        self.assertFalse(stamp_p.exists(), "Default read-only audit must not recreate skill_deploy_stamp.json")
 
-        r_tamp2 = _run_py_isolated(
+        r_am_v1 = _run_py_isolated(
             CLI_SCRIPT, ["govern", "audit", "--auto-migrate", "--cwd", str(ws_b), "--json"], env=env_b
         )
-        self.assertEqual(r_tamp2.returncode, 1, f"Tampered schema_version=1 was masked!\n{r_tamp2.stdout}")
-        tamp2_doc = json.loads(r_tamp2.stdout)
-        self.assertFalse(tamp2_doc.get("healthy"))
-        self.assertNotIn("config.json", tamp2_doc.get("migrated_files") or [])
-        self.assertEqual(json.loads(cfg_p.read_text(encoding="utf-8")).get("schema_version"), 1)
+        self.assertEqual(r_am_v1.returncode, 0, f"audit --auto-migrate failed on schema_version=1:\n{r_am_v1.stdout}")
+        am_v1_doc = json.loads(r_am_v1.stdout)
+        self.assertTrue(am_v1_doc.get("healthy"), am_v1_doc)
+        self.assertIn("config.json", am_v1_doc.get("migrated_files") or [])
+        self.assertIn("skill_deploy_stamp.json", am_v1_doc.get("migrated_files") or [])
+        self.assertEqual(json.loads(cfg_p.read_text(encoding="utf-8")).get("schema_version"), 2)
+        self.assertTrue(stamp_p.is_file())
+        self.assertTrue(json.loads(stamp_p.read_text(encoding="utf-8")).get("sandbox_skipped_host_targets"))
+        self.assertFalse((self.home_dir / ".config" / "muse" / "skills").exists())
+
+        # C3: Invalid schema_version values ("bad", 99, True, -1) MUST STILL fail BOTH audit AND audit --auto-migrate!
+        cfg_good_text = cfg_p.read_text(encoding="utf-8")
+        for bad_sv in ("bad", 99, True, -1):
+            cfg_bad = json.loads(cfg_good_text)
+            cfg_bad["schema_version"] = bad_sv
+            cfg_p.write_text(json.dumps(cfg_bad, ensure_ascii=False), encoding="utf-8")
+
+            r_tamp1 = _run_py_isolated(CLI_SCRIPT, ["govern", "audit", "--cwd", str(ws_b), "--json"], env=env_b)
+            self.assertEqual(r_tamp1.returncode, 1, (bad_sv, r_tamp1.stdout))
+            self.assertFalse(json.loads(r_tamp1.stdout).get("healthy"))
+
+            r_tamp2 = _run_py_isolated(
+                CLI_SCRIPT, ["govern", "audit", "--auto-migrate", "--cwd", str(ws_b), "--json"], env=env_b
+            )
+            self.assertEqual(r_tamp2.returncode, 1, f"Invalid schema_version={bad_sv!r} was masked!\n{r_tamp2.stdout}")
+            tamp2_doc = json.loads(r_tamp2.stdout)
+            self.assertFalse(tamp2_doc.get("healthy"))
+            self.assertNotIn("config.json", tamp2_doc.get("migrated_files") or [])
+            disk_sv = json.loads(cfg_p.read_text(encoding="utf-8")).get("schema_version")
+            self.assertEqual(type(disk_sv), type(bad_sv))
+            self.assertEqual(disk_sv, bad_sv)
+        cfg_p.write_text(cfg_good_text, encoding="utf-8")
 
         # MED-1: Malformed check_rules.json ({"rules": "corrupt"}) without schema_version must NOT be silently masked
         rules_p = data_b / "check_rules.json"
@@ -460,8 +493,56 @@ class MuseRsiV12Tests(unittest.TestCase):
             f"preflight median={med_preflight:.2f}ms runs={preflight_ms}",
             flush=True,
         )
-        self.assertLess(med_status, 300.0, f"govern status median {med_status}ms >= 300ms ceiling")
-        self.assertLess(med_preflight, 300.0, f"preflight median {med_preflight}ms >= 300ms ceiling")
+        self.assertLessEqual(med_status, 150.0, f"govern status median {med_status}ms > 150ms ceiling")
+        self.assertLessEqual(med_preflight, 180.0, f"preflight median {med_preflight}ms > 180ms ceiling")
+
+        # S2: Shared tests/bench_cli_latency.py hard assertion (normal rc=0 & injected delay rc=1)
+        bench_script = Path(__file__).resolve().parent / "bench_cli_latency.py"
+        self.assertTrue(bench_script.is_file(), f"Missing benchmark script: {bench_script}")
+        r_bench_ok = _run_py_isolated(
+            bench_script,
+            [
+                "--cli",
+                str(CLI_SCRIPT),
+                "--runs",
+                "5",
+                "--warmup",
+                "1",
+                "--status-ceiling-ms",
+                "150.0",
+                "--preflight-ceiling-ms",
+                "180.0",
+            ],
+            env=_isolated_env(),
+            timeout=60.0,
+        )
+        self.assertEqual(r_bench_ok.returncode, 0, f"bench_cli_latency.py failed:\n{r_bench_ok.stdout}\n{r_bench_ok.stderr}")
+        bench_ok_doc = json.loads(r_bench_ok.stdout)
+        self.assertTrue(bench_ok_doc.get("ok"), bench_ok_doc)
+        self.assertLessEqual(bench_ok_doc["results"]["govern_status"]["median_ms"], 150.0)
+        self.assertLessEqual(bench_ok_doc["results"]["preflight"]["median_ms"], 180.0)
+
+        r_bench_fail = _run_py_isolated(
+            bench_script,
+            [
+                "--cli",
+                str(CLI_SCRIPT),
+                "--runs",
+                "3",
+                "--warmup",
+                "1",
+                "--status-ceiling-ms",
+                "150.0",
+                "--preflight-ceiling-ms",
+                "180.0",
+            ],
+            env=_isolated_env({"MUSE_RSI_BENCH_INJECT_DELAY_MS": "200"}),
+            timeout=60.0,
+        )
+        self.assertEqual(r_bench_fail.returncode, 1, f"Injected delay did not fail benchmark:\n{r_bench_fail.stdout}")
+        bench_fail_doc = json.loads(r_bench_fail.stdout)
+        self.assertFalse(bench_fail_doc.get("ok"), bench_fail_doc)
+        self.assertTrue(bench_fail_doc.get("failures"), bench_fail_doc)
 
         # Verify lazy imports via -X importtime: govern status MUST NOT eagerly import _guards or _doc_inspect
         r_imp_st = _run_py_isolated(CLI_SCRIPT, status_args, env=env, py_flags=["-X", "importtime"])

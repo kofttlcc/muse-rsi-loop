@@ -1,4 +1,4 @@
-"""Core offline utilities for muse-rsi-loop v1.2.0 (100% Python 3 stdlib).
+"""Core offline utilities for muse-rsi-loop v1.2.1 (100% Python 3 stdlib).
 
 Ultra-fast startup module (<10ms cold under -I -B): constants, lazy 9-category
 redaction, atomic 0o600 I/O, 7-level writable path probe, reentrant PID-liveness
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -19,9 +20,9 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from datetime import datetime
     from pathlib import Path
-    from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+    from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 SCHEMA_VERSION = 2
 MAX_ACTIVE_EPISODES = 500
 AUTO_RETROSPECT_MARKER = "[MUSE_AUTO_RETROSPECT_RUN]"
@@ -162,8 +163,7 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def now_iso() -> str: return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def parse_iso(ts: str) -> Optional[datetime]:
@@ -178,21 +178,16 @@ def parse_iso(ts: str) -> Optional[datetime]:
         return None
 
 
-def _atomic_write_bytes(
-    path: Union[str, Path], raw: bytes, mode: int = 0o600, *, sync: bool = False, ensure_parent: bool = True,
-) -> None:
+def _atomic_write_bytes(path: Union[str, Path], raw: bytes, mode: int = 0o600, *, sync: bool = False, ensure_parent: bool = True) -> None:
     p_str = os.fspath(path)
     parent = os.path.dirname(p_str) or "."
     if ensure_parent:
         os.makedirs(parent, exist_ok=True)
     tmp = os.path.join(parent, f".{os.path.basename(p_str)}.tmp.{os.getpid()}.{time.monotonic_ns()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    closed = False
+    fd, closed = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), False
     try:
-        try:
-            os.fchmod(fd, mode)
-        except OSError:
-            pass
+        try: os.fchmod(fd, mode)
+        except OSError: pass
         view, written, total = memoryview(raw), 0, len(raw)
         while written < total:
             if (n := os.write(fd, view[written:])) <= 0:
@@ -205,10 +200,8 @@ def _atomic_write_bytes(
         os.replace(tmp, p_str)
     except Exception:
         for fn in (() if closed else (lambda: os.close(fd),)) + (lambda: os.unlink(tmp),):
-            try:
-                fn()
-            except OSError:
-                pass
+            try: fn()
+            except OSError: pass
         raise
 
 
@@ -241,12 +234,14 @@ def load_json(path: Union[str, Path], default: Any = None) -> Any:
 # --- 7-Level Writable Path Probe ---
 
 _PROBE_CACHE: Dict[Tuple[str, ...], str] = {}
+_PERSIST_INFO_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _DATA_SIG_VARS = ("MUSE_RSI_DATA_DIR", "HOME", "MUSE_PERSISTENT_ROOT", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "TMPDIR")
 _ENGINE_SIG_VARS = ("MUSE_RSI_ENGINE_DIR",) + _DATA_SIG_VARS
 
 
 def invalidate_probe_cache() -> None:
     _PROBE_CACHE.clear()
+    _PERSIST_INFO_CACHE.clear()
     _RESTORED_OK_DIRS.clear()
 
 
@@ -269,10 +264,8 @@ def _probe_writable_dir(cand: Union[str, Path]) -> bool:
 
 
 def _uid_tag() -> str:
-    try:
-        return str(os.getuid())
-    except Exception:
-        return "0"
+    try: return str(os.getuid())
+    except Exception: return "0"
 
 
 def _iter_leaf_candidates_str(leaf: str, *, include_override: bool = True) -> Iterator[str]:
@@ -280,8 +273,7 @@ def _iter_leaf_candidates_str(leaf: str, *, include_override: bool = True) -> It
 
     def _dedup(paths: List[str]) -> Iterator[str]:
         for p in paths:
-            norm = os.path.normpath(p)
-            if norm not in seen:
+            if (norm := os.path.normpath(p)) not in seen:
                 seen.add(norm)
                 yield norm
 
@@ -297,13 +289,11 @@ def _iter_leaf_candidates_str(leaf: str, *, include_override: bool = True) -> It
         import pwd
         if pw_dir := pwd.getpwuid(os.getuid()).pw_dir:
             fallbacks.append(os.path.join(pw_dir, ".muse-rsi", leaf))
-    except Exception:
-        pass
+    except Exception: pass
     try:
         if (ph := os.path.expanduser("~")) and os.path.isabs(ph):
             fallbacks.append(os.path.join(ph, ".muse-rsi", leaf))
-    except Exception:
-        pass
+    except Exception: pass
     for var_name, sub in (("MUSE_PERSISTENT_ROOT", ".muse-rsi"), ("XDG_DATA_HOME", "muse-rsi"), ("XDG_CONFIG_HOME", "muse-rsi")):
         if raw_v := os.environ.get(var_name, "").strip():
             fallbacks.append(os.path.join(os.path.expanduser(raw_v), sub, leaf))
@@ -330,13 +320,10 @@ def _resolve_leaf_dir_str(leaf: str, sig_vars: Tuple[str, ...]) -> str:
             return _PROBE_CACHE[sig]
     try:
         import tempfile
-        if td := tempfile.gettempdir():
-            lvl7 = os.path.join(td, f"muse-rsi-{_uid_tag()}", leaf)
-            if _probe_writable_dir(lvl7):
-                _PROBE_CACHE[sig] = os.path.realpath(lvl7)
-                return _PROBE_CACHE[sig]
-    except Exception:
-        pass
+        if (td := tempfile.gettempdir()) and _probe_writable_dir(lvl7 := os.path.join(td, f"muse-rsi-{_uid_tag()}", leaf)):
+            _PROBE_CACHE[sig] = os.path.realpath(lvl7)
+            return _PROBE_CACHE[sig]
+    except Exception: pass
     fallback = os.path.join("/tmp", f"muse-rsi-{_uid_tag()}", leaf)
     os.makedirs(fallback, exist_ok=True)
     _PROBE_CACHE[sig] = os.path.realpath(fallback)
@@ -377,12 +364,10 @@ class _FileLockCtx:
         if (depth := _LOCK_DEPTH.get(target_str, 0)) > 0:
             _LOCK_DEPTH[target_str], self._reentrant = depth + 1, True
             return
-
         os.makedirs(os.path.dirname(target_str) or ".", exist_ok=True)
         eff_stale = self._stale_sec if self._stale_sec is not None else float(os.environ.get("MUSE_RSI_LOCK_STALE_SEC", "10.0"))
         eff_timeout = self._timeout_sec if self._timeout_sec is not None else float(os.environ.get("MUSE_RSI_LOCK_TIMEOUT_SEC", "30.0"))
         fh = None
-
         if os.environ.get("MUSE_RSI_FORCE_OEXCL_LOCK", "") != "1":
             try:
                 fh = open(target_str, "a+", encoding="utf-8")
@@ -398,14 +383,10 @@ class _FileLockCtx:
                         if time.monotonic() >= deadline:
                             raise TimeoutError(f"Timed out waiting for flock: {target_str}")
                         time.sleep(0.02)
-            except OSError:
-                pass
+            except OSError: pass
             if fh is not None:
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-
+                try: fh.close()
+                except Exception: pass
         import _storage_sync as _ss
         self._oexcl_path, self._token = _ss._oexcl_acquire(target_str, eff_stale, eff_timeout)
         _LOCK_DEPTH[target_str] = 1
@@ -413,35 +394,30 @@ class _FileLockCtx:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         key = self._key
         if self._reentrant:
-            rem = _LOCK_DEPTH.get(key, 1) - 1
-            if rem <= 0:
-                _LOCK_DEPTH.pop(key, None)
-            else:
-                _LOCK_DEPTH[key] = rem
+            if (rem := _LOCK_DEPTH.get(key, 1) - 1) <= 0: _LOCK_DEPTH.pop(key, None)
+            else: _LOCK_DEPTH[key] = rem
             return
         _LOCK_DEPTH.pop(key, None)
         if self._fh is not None:
             for fn in (lambda: fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN), self._fh.close):
-                try:
-                    fn()
-                except Exception:
-                    pass
+                try: fn()
+                except Exception: pass
         elif self._oexcl_path:
             import _storage_sync as _ss
             _ss._oexcl_release(self._oexcl_path, self._token)
 
 
-def file_lock(
-    lock_path: Optional[Union[str, Path]] = None, *, stale_sec: Optional[float] = None, timeout_sec: Optional[float] = None,
-) -> _FileLockCtx:
-    """Reentrant file lock using flock with PID-liveness-checked O_EXCL fallback."""
+def file_lock(lock_path: Optional[Union[str, Path]] = None, *, stale_sec: Optional[float] = None, timeout_sec: Optional[float] = None) -> _FileLockCtx:
     return _FileLockCtx(lock_path, stale_sec, timeout_sec)
 
 
 # --- Config, Session ID & Fast-Path Engine Bootstrap Check ---
 
 def _default_config() -> Dict[str, Any]:
-    return {"schema_version": SCHEMA_VERSION, "version": VERSION, "persistent_root": "", "scan_depth": 4, "extra_excludes": [], "updated_at": now_iso()}
+    return {
+        "schema_version": SCHEMA_VERSION, "version": VERSION, "persistent_root": "",
+        "persistent_root_data_dir": "", "scan_depth": 4, "extra_excludes": [], "updated_at": now_iso(),
+    }
 
 
 def load_config() -> Dict[str, Any]:
@@ -453,19 +429,15 @@ def load_config() -> Dict[str, Any]:
     cfg["schema_version"], cfg["version"] = SCHEMA_VERSION, VERSION
     if not isinstance(cfg.get("extra_excludes"), list):
         cfg["extra_excludes"] = []
-    try:
-        cfg["scan_depth"] = max(1, int(cfg.get("scan_depth") or 4))
-    except (TypeError, ValueError):
-        cfg["scan_depth"] = 4
+    try: cfg["scan_depth"] = max(1, int(cfg.get("scan_depth") or 4))
+    except (TypeError, ValueError): cfg["scan_depth"] = 4
     cfg["persistent_root"] = str(cfg.get("persistent_root") or "").strip()
+    cfg["persistent_root_data_dir"] = str(cfg.get("persistent_root_data_dir") or "").strip()
     return cfg
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
-    out = _default_config()
-    if isinstance(cfg, dict):
-        out.update(cfg)
-    out.update({"schema_version": SCHEMA_VERSION, "version": VERSION, "updated_at": now_iso()})
+    out = {**_default_config(), **(cfg if isinstance(cfg, dict) else {}), "schema_version": SCHEMA_VERSION, "version": VERSION, "updated_at": now_iso()}
     atomic_write_json(os.path.join(_data_dir_str(), "config.json"), out, mode=0o600)
     invalidate_probe_cache()
 
@@ -478,52 +450,38 @@ def _sanitize_slug(raw: str) -> str:
     out, in_bad = [], False
     for ch in raw:
         if ch in _SLUG_SAFE_CHARS:
-            out.append(ch)
-            in_bad = False
+            out.append(ch); in_bad = False
         elif not in_bad:
-            out.append("_")
-            in_bad = True
+            out.append("_"); in_bad = True
     return "".join(out).strip("._") or "default"
 
 
-def project_slug_from_cwd(cwd: str) -> str:
-    return _sanitize_slug(os.path.basename(os.path.normpath(cwd)).strip() or "default") if cwd else "default"
-
-
-def short_hash(text: str) -> str:
-    import hashlib
-    return hashlib.sha1((text or "").encode("utf-8", errors="replace")).hexdigest()[:12]
+def project_slug_from_cwd(cwd: str) -> str: return _sanitize_slug(os.path.basename(os.path.normpath(cwd)).strip() or "default") if cwd else "default"
+def short_hash(text: str) -> str: return hashlib.sha1((text or "").encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
 def resolve_session_id(explicit_session_id: str = "", cwd: str = "", payload: Optional[Dict[str, Any]] = None) -> str:
     """Resolve deterministic subshell-safe session ID (never using parent PID)."""
-    if (exp := str(explicit_session_id or "").strip()) and exp != "default":
-        return exp
+    if (exp := str(explicit_session_id or "").strip()) and exp != "default": return exp
     if isinstance(payload, dict):
         for k in _SESSION_PAYLOAD_KEYS:
-            if (val := str(payload.get(k) or "").strip()) and val != "default":
-                return val
+            if (val := str(payload.get(k) or "").strip()) and val != "default": return val
     for env_name in _SESSION_ENV_VARS:
-        if (val := os.environ.get(env_name, "").strip()) and val != "default":
-            return val
+        if (val := os.environ.get(env_name, "").strip()) and val != "default": return val
     if isinstance(payload, dict) and (tp := str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()):
         return f"tr-{short_hash(tp)}"
     eff_cwd = (cwd or "").strip()
     if not eff_cwd:
-        try:
-            eff_cwd = os.getcwd()
-        except OSError:
-            eff_cwd = "/tmp"
-    try:
-        resolved_cwd = os.path.realpath(os.path.expanduser(eff_cwd))
-    except Exception:
-        resolved_cwd = eff_cwd
+        try: eff_cwd = os.getcwd()
+        except OSError: eff_cwd = "/tmp"
+    try: resolved_cwd = os.path.realpath(os.path.expanduser(eff_cwd))
+    except Exception: resolved_cwd = eff_cwd
     return f"ws-{project_slug_from_cwd(resolved_cwd)}-{short_hash(resolved_cwd)[:8]}"
 
 
-def _collect_runtime_file_stats(root: Union[str, Path]) -> Dict[str, List[int]]:
-    """Collect {rel_posix: [st_mtime_ns, st_size]} via stat-only os.scandir walk."""
-    stats: Dict[str, List[int]] = {}
+def _compute_runtime_manifest(root: Union[str, Path], *, include_file_hashes: bool = False) -> Dict[str, Any]:
+    """Single-pass os.scandir walk computing [mtime_ns, size, ino] file_stats and exact manifest_sha256."""
+    entries: List[Tuple[str, str, List[int]]] = []
     root_str = os.fspath(root)
 
     def _walk_dir(dir_str: str, rel_prefix: str) -> None:
@@ -538,75 +496,110 @@ def _collect_runtime_file_stats(root: Union[str, Path]) -> Dict[str, List[int]]:
                             _walk_dir(e.path, rel)
                     elif e.is_file(follow_symlinks=False) and not e.name.endswith((".pyc", ".pyo")) and e.name != ".DS_Store":
                         st = e.stat(follow_symlinks=False)
-                        stats[rel] = [int(st.st_mtime_ns), int(st.st_size)]
+                        entries.append((rel, e.path, [int(st.st_mtime_ns), int(st.st_size), int(st.st_ino)]))
         except OSError:
             return
 
     for item in WHITELIST_RUNTIME_TOP_ITEMS:
         p_str = os.path.join(root_str, item)
-        try:
-            st = os.lstat(p_str)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            continue
+        try: st = os.lstat(p_str)
+        except OSError: continue
+        if stat.S_ISLNK(st.st_mode): continue
         if stat.S_ISREG(st.st_mode):
-            stats[item] = [int(st.st_mtime_ns), int(st.st_size)]
+            entries.append((item, p_str, [int(st.st_mtime_ns), int(st.st_size), int(st.st_ino)]))
         elif stat.S_ISDIR(st.st_mode):
             _walk_dir(p_str, item)
-    return stats
+
+    entries.sort(key=lambda x: x[0])
+    h, file_stats = hashlib.sha256(), {}
+    file_hashes: Optional[Dict[str, str]] = {} if include_file_hashes else None
+    for rel, abs_p, st_vec in entries:
+        file_stats[rel] = st_vec
+        with open(abs_p, "rb") as fh:
+            raw = fh.read()
+        if file_hashes is not None:
+            file_hashes[rel] = hashlib.sha256(raw).hexdigest()
+        h.update(rel.encode("utf-8") + b"\x00" + raw + b"\x00")
+    out: Dict[str, Any] = {"manifest_sha256": h.hexdigest(), "file_count": len(file_stats), "file_stats": file_stats}
+    if file_hashes is not None:
+        out["files"] = file_hashes
+    return out
 
 
-def ensure_engine_bootstrapped() -> Dict[str, Any]:
-    """Fast-path (<1ms) bootstrap check; lazy-imports _storage_sync only on miss or upgrade."""
-    src_root_str, dst_root_str = _plugin_source_root_str(), _engine_dir_str()
+def _collect_runtime_file_stats(root: Union[str, Path]) -> Dict[str, List[int]]: return _compute_runtime_manifest(root)["file_stats"]
+
+
+def ensure_engine_bootstrapped(*, auto_migrate: bool = True) -> Dict[str, Any]:
+    """Fast-path (~1.5ms) SHA-256 bootstrap check; skips host engine sync under MUSE_RSI_DATA_DIR sandbox."""
+    src_root_str = _plugin_source_root_str()
+    if os.environ.get("MUSE_RSI_DATA_DIR", "").strip() and not os.environ.get("MUSE_RSI_ENGINE_DIR", "").strip():
+        home_env = os.environ.get("HOME", "").strip()
+        if home_env and os.path.realpath(os.path.join(os.path.expanduser(home_env), ".muse-rsi", "engine")) == src_root_str:
+            return {"bootstrapped": False, "engine_dir": src_root_str, "already_in_engine": True}
+        return {"bootstrapped": False, "engine_dir": src_root_str, "sandbox_skipped_engine_sync": True}
+
+    dst_root_str = _engine_dir_str()
     if src_root_str == dst_root_str:
         return {"bootstrapped": False, "engine_dir": dst_root_str, "already_in_engine": True}
-
     skill_stamp_file = os.path.join(_data_dir_str(), "skill_deploy_stamp.json")
     stamp = load_json(os.path.join(dst_root_str, ".engine_stamp.json"), None)
-    scripts_dst = os.path.join(dst_root_str, "scripts")
-    has_core = all(os.path.isfile(os.path.join(scripts_dst, f)) for f in RUNTIME_SCRIPT_FILES)
-
-    cur_stats: Optional[Dict[str, List[int]]] = None
+    has_core = all(os.path.isfile(os.path.join(dst_root_str, "scripts", f)) for f in RUNTIME_SCRIPT_FILES)
+    cur_manifest = _compute_runtime_manifest(src_root_str)
     if (
         isinstance(stamp, dict) and stamp.get("version") == VERSION and stamp.get("source") == src_root_str
-        and isinstance(stamp.get("file_stats"), dict) and isinstance(stamp.get("manifest_sha256"), str)
-        and has_core and os.path.isfile(skill_stamp_file)
+        and stamp.get("manifest_sha256") == cur_manifest["manifest_sha256"] and has_core and os.path.isfile(skill_stamp_file)
     ):
-        cur_stats = _collect_runtime_file_stats(src_root_str)
-        if cur_stats == stamp["file_stats"]:
-            return {"bootstrapped": False, "engine_dir": dst_root_str, "cached": True}
-
+        return {"bootstrapped": False, "engine_dir": dst_root_str, "cached": True}
     import _storage_sync as _ss
-    return _ss.do_engine_bootstrap(_to_path(src_root_str), _to_path(dst_root_str), stamp=stamp, has_core=has_core, cur_stats=cur_stats)
+    return _ss.do_engine_bootstrap(
+        _to_path(src_root_str), _to_path(dst_root_str),
+        stamp=stamp, has_core=has_core, cur_manifest=cur_manifest, auto_migrate=auto_migrate,
+    )
 
 
-def _resolve_persistent_root_str(payload_cwd: str = "") -> str:
-    """Resolve persistent root in pure os.path: env -> config -> ancestor snapshot -> data parent."""
-    sig = ("persist", payload_cwd) + _env_cache_sig("MUSE_PERSISTENT_ROOT", "MUSE_RSI_DATA_DIR", "HOME", "TMPDIR")
-    if (cached := _PROBE_CACHE.get(sig)) is not None and os.path.isdir(cached):
-        return cached
+def resolve_persistent_root_info(payload_cwd: str = "") -> Dict[str, Any]:
+    """Resolve persistent root with airtight MUSE_RSI_DATA_DIR isolation and foreign config.json guard."""
+    dd_str = _data_dir_str()
+    try:
+        st_cfg = os.stat(os.path.join(dd_str, "config.json"))
+        cfg_sig: Tuple[int, int] = (int(st_cfg.st_mtime_ns), int(st_cfg.st_size))
+    except OSError:
+        cfg_sig = (0, 0)
+    sig = ("persist", payload_cwd, dd_str, cfg_sig) + _env_cache_sig("MUSE_PERSISTENT_ROOT", "MUSE_RSI_DATA_DIR", "HOME", "TMPDIR")
+    if (cached := _PERSIST_INFO_CACHE.get(sig)) is not None and os.path.isdir(cached["root"]):
+        return dict(cached)
 
-    def _cache_ret(p_str: str) -> str:
-        resolved = os.path.realpath(p_str)
-        _PROBE_CACHE[sig] = resolved
-        return resolved
+    def _cache_ret(p_str: str, isolated: bool, warning: str, source: str) -> Dict[str, Any]:
+        info = {"root": os.path.realpath(p_str), "isolated_snapshot": isolated, "isolation_warning": warning, "source": source}
+        _PERSIST_INFO_CACHE[sig] = info
+        return dict(info)
 
-    for raw_root in (os.environ.get("MUSE_PERSISTENT_ROOT", "").strip(),):
-        if raw_root and _probe_writable_dir(cand := os.path.expanduser(raw_root)):
-            return _cache_ret(cand)
-    if (cfg_root := str(load_config().get("persistent_root") or "").strip()) and _probe_writable_dir(cand := os.path.expanduser(cfg_root)):
-        return _cache_ret(cand)
+    if (raw_root := os.environ.get("MUSE_PERSISTENT_ROOT", "").strip()) and _probe_writable_dir(cand := os.path.expanduser(raw_root)):
+        return _cache_ret(cand, False, "", "env")
+
+    data_override, isolation_warning, cfg = bool(os.environ.get("MUSE_RSI_DATA_DIR", "").strip()), "", load_config()
+    if cfg_root := str(cfg.get("persistent_root") or "").strip():
+        if data_override:
+            cfg_bound, bound_ok = str(cfg.get("persistent_root_data_dir") or "").strip(), False
+            if cfg_bound:
+                try: bound_ok = os.path.realpath(os.path.expanduser(cfg_bound)) == dd_str
+                except Exception: bound_ok = False
+            if bound_ok:
+                if _probe_writable_dir(cand := os.path.expanduser(cfg_root)):
+                    return _cache_ret(cand, False, "", "config")
+            else:
+                isolation_warning = f"Ignored foreign config.json persistent_root ({cfg_root}) under MUSE_RSI_DATA_DIR isolation"
+        elif _probe_writable_dir(cand := os.path.expanduser(cfg_root)):
+            return _cache_ret(cand, False, "", "config")
+
+    if data_override:
+        return _cache_ret(dd_str, True, isolation_warning, "isolated_data_dir")
 
     walk_seeds: List[str] = []
     for raw_s in (payload_cwd, os.path.join(os.path.expanduser(h), "workspace") if (h := os.environ.get("HOME", "").strip()) else ""):
         if raw_s:
-            try:
-                walk_seeds.append(os.path.realpath(os.path.expanduser(raw_s)))
-            except Exception:
-                pass
-
+            try: walk_seeds.append(os.path.realpath(os.path.expanduser(raw_s)))
+            except Exception: pass
     seen_anc: Set[str] = set()
     for cur in walk_seeds:
         while cur:
@@ -616,13 +609,82 @@ def _resolve_persistent_root_str(payload_cwd: str = "") -> str:
                 snap_dir = os.path.join(cur, ".muse-rsi")
                 try:
                     if os.path.isfile(os.path.join(snap_dir, "snapshot.json")) and _probe_writable_dir(snap_dir):
-                        return _cache_ret(cur)
-                except OSError:
-                    pass
-            if (parent := os.path.dirname(cur)) == cur:
-                break
+                        return _cache_ret(cur, False, "", "ancestor_snapshot")
+                except OSError: pass
+            if (parent := os.path.dirname(cur)) == cur: break
             cur = parent
-    return _cache_ret(os.path.dirname(_data_dir_str()))
+    return _cache_ret(os.path.dirname(dd_str), False, "", "data_parent")
+
+
+def _resolve_persistent_root_str(payload_cwd: str = "") -> str: return resolve_persistent_root_info(payload_cwd)["root"]
+
+
+def compute_false_block_rate(triggered: int, overturned: int) -> Optional[float]:
+    tr, ov = int(triggered or 0), int(overturned or 0)
+    return round(ov / tr, 4) if tr > 0 else None
+
+
+def update_rule_metric_entry(
+    state: Dict[str, Any], rule_id: str, *, add_triggered: int = 0, add_overturned: int = 0,
+    activated_at: str = "", proposal_id: str = "", note: str = "",
+) -> Dict[str, Any]:
+    """Single-source updater for state['rule_metrics'][rule_id]."""
+    rm = state.get("rule_metrics")
+    if not isinstance(rm, dict):
+        rm = state["rule_metrics"] = {}
+    rid = str(rule_id or "").strip()
+    entry = rm.get(rid)
+    if not isinstance(entry, dict):
+        entry = rm[rid] = {"triggered_blocks": 0, "overturned_blocks": 0}
+    now_str = now_iso()
+    tr, ov = int(entry.get("triggered_blocks") or 0) + int(add_triggered or 0), int(entry.get("overturned_blocks") or 0) + int(add_overturned or 0)
+    entry.update({
+        "triggered_blocks": tr, "overturned_blocks": ov,
+        "false_block_rate": compute_false_block_rate(tr, ov),
+        "anomalous_overturn_exceeds_triggers": bool(ov > tr),
+    })
+    if add_triggered > 0: entry["last_triggered_at"] = now_str
+    if add_overturned > 0: entry["last_overturned_at"] = now_str
+    if activated_at: entry["activated_at"] = activated_at
+    if proposal_id: entry["proposal_id"] = proposal_id
+    if clean_note := redact_secrets(str(note or "").strip())[:240]:
+        entry["false_block_notes"] = (list(entry.get("false_block_notes") or []) + [{"note": clean_note, "at": now_str}])[-5:]
+    return entry
+
+
+def compute_proposal_metrics(proposals: Sequence[Any], state: Any = None) -> Dict[str, Any]:
+    """Single canonical proposal & rule metrics shared by govern status and govern proposals."""
+    plist = [p for p in (proposals or ()) if isinstance(p, dict)]
+    pending = sum(1 for p in plist if p.get("status") == "pending")
+    approved = sum(1 for p in plist if p.get("status") == "approved")
+    rejected = sum(1 for p in plist if p.get("status") == "rejected")
+    decided = approved + rejected
+    rej_reasons = [
+        {"proposal_id": str(p.get("id") or ""), "type": str(p.get("type") or ""),
+         "reason": str(p.get("rejected_reason") or ""), "decided_at": str(p.get("decided_at") or p.get("rejected_at") or "")}
+        for p in plist if p.get("status") == "rejected" and str(p.get("rejected_reason") or "").strip()
+    ]
+    raw_rm = state.get("rule_metrics") if isinstance(state, dict) and isinstance(state.get("rule_metrics"), dict) else {}
+    rule_metrics: Dict[str, Any] = {}
+    tot_trig = tot_over = 0
+    for rid, m in raw_rm.items():
+        if not isinstance(m, dict): continue
+        tr, ov = int(m.get("triggered_blocks") or 0), int(m.get("overturned_blocks") or 0)
+        tot_trig, tot_over = tot_trig + tr, tot_over + ov
+        rule_metrics[str(rid)] = {
+            **m, "triggered_blocks": tr, "overturned_blocks": ov,
+            "false_block_rate": compute_false_block_rate(tr, ov),
+            "anomalous_overturn_exceeds_triggers": bool(ov > tr),
+        }
+    return {
+        "total_generated": len(plist), "pending": pending, "approved": approved, "rejected": rejected,
+        "approval_rate": round(approved / decided, 4) if decided > 0 else 0.0,
+        "approval_rate_formula": "approved / (approved + rejected)",
+        "rejection_reasons": rej_reasons, "rule_metrics": rule_metrics,
+        "triggered_blocks_scope": "log_and_stop_enforcements (standalone gate is read-only)",
+        "activated_rule_false_block_rate": compute_false_block_rate(tot_trig, tot_over),
+        "anomalous_overturn_exceeds_triggers": bool(tot_over > tot_trig),
+    }
 
 
 def _delegate_restore(dd_str: str, payload_cwd: str, force_artifacts: Optional[Set[str]]) -> bool:
@@ -716,6 +778,7 @@ _CLASSIFY_EXPORTS = frozenset({
     "custom_topics_path", "load_custom_topics", "save_custom_topics", "register_custom_topic",
     "extract_topic_tags", "_ACCURACY_PUSHBACK_RE", "_STYLE_REWORK_RE", "_EXPLICIT_SATISFACTION_RE",
     "_SATISFACTION_NEGATION_RE", "_META_DISCUSSION_RE", "_DIRECT_CRITICISM_RE",
+    "_IMPERATIVE_REWORK_RE", "_THIRD_PARTY_HYPOTHETICAL_RE",
 })
 
 

@@ -32,7 +32,7 @@ TOOLS_DIR = MUSE_ROOT / "tools"
 DIST_DIR = MUSE_ROOT / "dist"
 PYTHON_BIN = sys.executable or "/usr/bin/python3"
 
-EXPECTED_VERSION = "1.2.0"
+EXPECTED_VERSION = "1.2.1"
 TEMPLATE_INSTRUCTIONS_MAX_BYTES = 1800
 FIXED_MTIME = 1767225600
 FIXED_ZIP_DT = (2026, 1, 1, 0, 0, 0)
@@ -469,7 +469,7 @@ class MuseRsiAdversarialTests(unittest.TestCase):
         self.assertEqual(discovered_files, set(EXPECTED_RUNTIME_WHITELIST))
         self.assertEqual(plugin_jsons, [".claude-plugin/plugin.json"])
 
-        # 1b. Version parity (1.2.0) and template size cap (<= 1800 bytes)
+        # 1b. Version parity (1.2.1) and template size cap (<= 1800 bytes)
         manifest_doc = json.loads((PLUGIN_SRC / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest_doc.get("version"), EXPECTED_VERSION)
         core_text = (PLUGIN_SRC / "scripts" / "_core.py").read_text(encoding="utf-8")

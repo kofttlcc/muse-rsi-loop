@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified ultra-fast lazy-importing CLI entrypoint for muse-rsi-loop v1.2.0 (100% offline stdlib)."""
+"""Unified ultra-fast lazy-importing CLI entrypoint for muse-rsi-loop v1.2.1 (100% offline stdlib)."""
 
 from __future__ import annotations
 
@@ -59,67 +59,31 @@ def _parse_negative_fixtures(raw_csv_or_json: str, repeated: Optional[Sequence[s
     return list(dict.fromkeys(out))
 
 
-def _lightweight_proposal_metrics(proposals: Sequence[Any], state: Any) -> Dict[str, Any]:
-    plist = [p for p in (proposals or ()) if isinstance(p, dict)]
-    pending = sum(1 for p in plist if p.get("status") == "pending")
-    approved = sum(1 for p in plist if p.get("status") == "approved")
-    rejected = sum(1 for p in plist if p.get("status") == "rejected")
-    decided = approved + rejected
-    rej_reasons = [
-        {
-            "proposal_id": str(p.get("id") or ""), "type": str(p.get("type") or ""),
-            "reason": str(p.get("rejected_reason") or ""),
-            "decided_at": str(p.get("decided_at") or p.get("rejected_at") or ""),
-        }
-        for p in plist if p.get("status") == "rejected" and str(p.get("rejected_reason") or "").strip()
-    ]
-    raw_rm = state.get("rule_metrics") if isinstance(state, dict) and isinstance(state.get("rule_metrics"), dict) else {}
-    rule_metrics: Dict[str, Any] = {}
-    tot_trig = tot_over = 0
-    for rid, m in raw_rm.items():
-        if not isinstance(m, dict):
-            continue
-        tr, ov = int(m.get("triggered_blocks") or 0), int(m.get("overturned_blocks") or 0)
-        tot_trig += tr
-        tot_over += ov
-        cp = dict(m)
-        cp.update({"triggered_blocks": tr, "overturned_blocks": ov, "false_block_rate": round(ov / max(tr, ov, 1), 4) if (tr or ov) else 0.0})
-        rule_metrics[str(rid)] = cp
-
-    return {
-        "total_generated": len(plist), "pending": pending, "approved": approved, "rejected": rejected,
-        "approval_rate": round(approved / decided, 4) if decided > 0 else 0.0,
-        "rejection_reasons": rej_reasons, "rule_metrics": rule_metrics,
-        "activated_rule_false_block_rate": round(tot_over / max(tot_trig, tot_over, 1), 4) if (tot_trig or tot_over) else 0.0,
-    }
-
-
 def _run_govern_status(cwd: str) -> int:
-    """Ultra-fast status path: imports only _core when all core files exist on disk."""
+    """Ultra-fast strict status path: imports only _core when all v2 core files exist cleanly on disk."""
     import _core as C
 
     eff_cwd = cwd or os.getcwd()
     C.ensure_engine_bootstrapped()
-    dd_str = os.fspath(C.data_dir())
+    C.restore_from_snapshot_if_needed(eff_cwd)
+    dd_str = C._data_dir_str()
 
     exp_doc, exp_st = C.load_json_strict(os.path.join(dd_str, "experience_db.json"), None)
     rules_doc, rules_st = C.load_json_strict(os.path.join(dd_str, "check_rules.json"), None)
     st_doc, st_st = C.load_json_strict(os.path.join(dd_str, "retrospect_state.json"), None)
+    props_doc, props_st = C.load_json_strict(os.path.join(dd_str, "pending_proposals.json"), None)
 
-    exp_ok = exp_st == "ok" and isinstance(exp_doc, dict) and isinstance(exp_doc.get("cards"), list)
-    rules_ok = rules_st == "ok" and (isinstance(rules_doc, list) or (isinstance(rules_doc, dict) and isinstance(rules_doc.get("rules"), list)))
-    st_ok = st_st == "ok" and isinstance(st_doc, dict) and isinstance(st_doc.get("sessions"), dict)
+    exp_ok = exp_st == "ok" and isinstance(exp_doc, dict) and isinstance(exp_doc.get("cards"), list) and exp_doc.get("schema_version") == C.SCHEMA_VERSION
+    rules_ok = rules_st == "ok" and isinstance(rules_doc, dict) and isinstance(rules_doc.get("rules"), list) and rules_doc.get("schema_version") == C.SCHEMA_VERSION
+    st_ok = st_st == "ok" and isinstance(st_doc, dict) and isinstance(st_doc.get("sessions"), dict) and st_doc.get("schema_version") == C.SCHEMA_VERSION
+    props_ok = props_st != "corrupt" and (props_st == "missing" or (isinstance(props_doc, dict) and isinstance(props_doc.get("proposals"), list)))
 
-    if exp_ok and rules_ok and st_ok:
+    if exp_ok and rules_ok and st_ok and props_ok:
         cards = [c for c in exp_doc["cards"] if isinstance(c, dict)]
-        rules = [r for r in (rules_doc if isinstance(rules_doc, list) else rules_doc["rules"]) if isinstance(r, dict)]
+        rules = [r for r in rules_doc["rules"] if isinstance(r, dict)]
         st = st_doc
-        cfg_doc, cfg_st = C.load_json_strict(os.path.join(dd_str, "config.json"), None)
-        persistent_root = str(cfg_doc.get("persistent_root") or "").strip() if (cfg_st == "ok" and isinstance(cfg_doc, dict)) else ""
-        props_doc, props_st = C.load_json_strict(os.path.join(dd_str, "pending_proposals.json"), None)
-        props = props_doc["proposals"] if (props_st == "ok" and isinstance(props_doc, dict) and isinstance(props_doc.get("proposals"), list)) else []
-        ep_file = os.path.join(dd_str, "episodes.jsonl")
-        eps_count = 0
+        props = props_doc["proposals"] if (props_st == "ok" and isinstance(props_doc, dict)) else []
+        ep_file, eps_count = os.path.join(dd_str, "episodes.jsonl"), 0
         if os.path.isfile(ep_file):
             try:
                 with open(ep_file, "r", encoding="utf-8", errors="replace") as fh:
@@ -127,7 +91,6 @@ def _run_govern_status(cwd: str) -> int:
             except OSError:
                 eps_count = 0
     else:
-        C.restore_from_snapshot_if_needed(eff_cwd)
         import _guards as G
         import _proposals as P
         import _retrospect as R
@@ -135,23 +98,45 @@ def _run_govern_status(cwd: str) -> int:
 
         cards, rules, st = S.list_cards(payload_cwd=eff_cwd), G.load_rules(eff_cwd), R.load_state(eff_cwd)
         eps_count, props = len(R.load_episodes(eff_cwd)), P.load_proposals(eff_cwd)
-        persistent_root = str(C.load_config().get("persistent_root") or "").strip()
 
     dims = ("PREF", "FACT", "TOPIC")
     by_dim = {d: sum(1 for c in cards if str(c.get("dimension") or "").strip().upper() == d and c.get("status") != "retired") for d in dims}
     act_dim = {d: sum(1 for c in cards if str(c.get("dimension") or "").strip().upper() == d and c.get("status") == "active") for d in dims}
-    pm = _lightweight_proposal_metrics(props, st)
+    cards_retired = sum(1 for c in cards if c.get("status") == "retired")
 
-    _print_out({
-        "ok": True, "version": C.VERSION, "schema_version": C.SCHEMA_VERSION,
-        "data_dir": dd_str, "persistent_root": persistent_root,
+    pending_conf, now_dt = 0, None
+    sessions_map = st.get("sessions") if isinstance(st, dict) and isinstance(st.get("sessions"), dict) else {}
+    for sdata in sessions_map.values():
+        if not isinstance(sdata, dict) or not isinstance(pc := sdata.get("pending_confirmation"), dict):
+            continue
+        if now_dt is None:
+            now_dt = C.now_utc()
+        if exp_s := str(pc.get("expires_at") or "").strip():
+            if (exp_dt := C.parse_iso(exp_s)) is None or exp_dt > now_dt:
+                pending_conf += 1
+        elif ref_s := str(pc.get("ts") or pc.get("at") or "").strip():
+            if (ref_dt := C.parse_iso(ref_s)) is None or (now_dt - ref_dt).total_seconds() < 86400:
+                pending_conf += 1
+        else:
+            pending_conf += 1
+
+    pinfo = C.resolve_persistent_root_info(eff_cwd)
+    pm = C.compute_proposal_metrics(props, st)
+    out: Dict[str, Any] = {
+        "ok": True, "version": C.VERSION, "schema_version": C.SCHEMA_VERSION, "data_dir": dd_str,
+        "persistent_root": pinfo["root"], "effective_persistent_root": pinfo["root"],
+        "isolated_snapshot": bool(pinfo["isolated_snapshot"]),
         "cards_total": len(cards), "cards_count": len(cards),
+        "cards_retired": cards_retired, "cards_active_and_probation": len(cards) - cards_retired,
         "by_dimension": by_dim, "active_by_dimension": act_dim,
         "rules_active": sum(1 for r in rules if r.get("status") == "active"), "rules_count": len(rules),
         "episodes_total": eps_count, "episodes_count": eps_count,
-        "pending_proposals_count": pm["pending"], "proposal_metrics": pm,
-        "last_retrospect_at": str(st.get("last_retrospect_at") or ""),
-    })
+        "pending_confirmations_count": pending_conf, "pending_proposals_count": pm["pending"],
+        "proposal_metrics": pm, "last_retrospect_at": str(st.get("last_retrospect_at") or ""),
+    }
+    if pinfo["isolation_warning"]:
+        out["isolation_warning"] = pinfo["isolation_warning"]
+    _print_out(out)
     return 0
 
 
@@ -227,7 +212,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         os.environ["MUSE_PERSISTENT_ROOT"] = pers
         C.invalidate_probe_cache()
 
-    boot = C.ensure_engine_bootstrapped()
+    boot = C.ensure_engine_bootstrapped(auto_migrate=False)
     restored = SS.restore_from_snapshot_if_needed(cwd)
     cfg = C.load_config()
     if pers:
@@ -235,6 +220,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             cfg["persistent_root"] = os.path.realpath(os.path.expanduser(pers))
         except Exception:
             cfg["persistent_root"] = pers
+        cfg["persistent_root_data_dir"] = C._data_dir_str()
     if pers or not C.config_path().exists():
         C.save_config(cfg)
 
@@ -251,9 +237,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     snap = SS.sync_snapshot(cwd)
     _print_out({
         "ok": True, "version": C.VERSION, "schema_version": C.SCHEMA_VERSION,
-        "data_dir": str(C.data_dir()), "engine_dir": str(C.engine_dir()),
-        "persistent_root": cfg.get("persistent_root", ""), "bootstrap": boot,
-        "restored_from_snapshot": restored, "migrated_files": mig.get("migrated_files") or [],
+        "data_dir": str(C.data_dir()), "engine_dir": str(boot.get("engine_dir") or C.engine_dir()),
+        "persistent_root": cfg.get("persistent_root", ""),
+        "effective_persistent_root": snap.get("effective_persistent_root", ""),
+        "isolated_snapshot": bool(snap.get("isolated_snapshot", False)),
+        "isolation_warning": str(snap.get("isolation_warning") or ""),
+        "bootstrap": boot, "restored_from_snapshot": restored,
+        "migrated_files": mig.get("migrated_files") or [],
         "cards_count": len(db.get("cards") or []), "rules_count": len(rules), "snapshot": snap,
     })
     return 0
@@ -325,40 +315,28 @@ def cmd_govern(args: argparse.Namespace) -> int:
     action = args.govern_action
     if action == "selftest":
         import _audit as A
-        res = A.run_selftest()
-        _print_out(res)
+        res = A.run_selftest(); _print_out(res)
         return 0 if res.get("ok") else 1
-
     cwd = args.cwd or os.getcwd()
-
-    # C1 Lock: audit is strictly read-only unless --auto-migrate is explicitly passed
-    if action == "audit":
+    if action == "audit":  # C1 Lock: strictly read-only unless --auto-migrate
         import _audit as A
-        res = A.audit_system(cwd=cwd, auto_migrate=bool(getattr(args, "auto_migrate", False)))
-        _print_out(res)
+        res = A.audit_system(cwd=cwd, auto_migrate=bool(getattr(args, "auto_migrate", False))); _print_out(res)
         return 0 if res.get("healthy") else 1
-
-    if action == "status":
-        return _run_govern_status(cwd)
-
+    if action == "status": return _run_govern_status(cwd)
     if action == "migrate":
         import _storage_sync as SS
-        res = SS.migrate_state_files(cwd, sync_snap=True, legacy_only=False)
-        _print_out(res)
+        res = SS.migrate_state_files(cwd, sync_snap=True, legacy_only=False); _print_out(res)
         return 0 if res.get("ok") else 1
 
     import _core as C
-    C.ensure_engine_bootstrapped()
-    C.restore_from_snapshot_if_needed(cwd)
+    C.ensure_engine_bootstrapped(); C.restore_from_snapshot_if_needed(cwd)
 
     if action == "list":
         import _store as S
-        _print_out({"ok": True, "cards": S.list_cards(dimension=args.dimension, status=args.status, payload_cwd=cwd)})
-        return 0
+        _print_out({"ok": True, "cards": S.list_cards(dimension=args.dimension, status=args.status, payload_cwd=cwd)}); return 0
     if action == "rules":
         import _guards as G
-        _print_out({"ok": True, "rules": G.load_rules(cwd)})
-        return 0
+        _print_out({"ok": True, "rules": G.load_rules(cwd)}); return 0
     if action == "add":
         import _store as S
         card = S.add_card(
@@ -367,19 +345,14 @@ def cmd_govern(args: argparse.Namespace) -> int:
             keywords=_split_csv(args.keywords), non_guardable=args.non_guardable,
             project_slug=C.project_slug_from_cwd(cwd), payload_cwd=cwd,
         )
-        C.sync_snapshot(cwd)
-        _print_out({"ok": True, "card": card})
-        return 0
+        C.sync_snapshot(cwd); _print_out({"ok": True, "card": card}); return 0
     if action == "retire":
         import _store as S
         ok = S.retire_card(args.id, payload_cwd=cwd)
-        if ok:
-            C.sync_snapshot(cwd)
-        _print_out({"ok": ok, "id": args.id})
-        return 0 if ok else 1
+        if ok: C.sync_snapshot(cwd)
+        _print_out({"ok": ok, "id": args.id}); return 0 if ok else 1
     if action == "add-rule":
-        import _guards as G
-        import _retrospect as R
+        import _guards as G, _retrospect as R
         rule_obj = {
             "id": args.id or "", "dimension": args.dimension or "FACT", "title": args.title,
             "trigger_regex": args.trigger_regex, "unless_regex": args.unless_regex,
@@ -388,20 +361,15 @@ def cmd_govern(args: argparse.Namespace) -> int:
             "negative_fixtures": args.negative_fixture or [], "reason": args.reason or args.title,
         }
         res = G.add_verified_rule(rule_obj, extra_episodes=R.load_episodes(cwd), payload_cwd=cwd)
-        if res.get("ok"):
-            C.sync_snapshot(cwd)
-        _print_out(res)
-        return 0 if res.get("ok") else 1
+        if res.get("ok"): C.sync_snapshot(cwd)
+        _print_out(res); return 0 if res.get("ok") else 1
     if action == "add-topic":
         import _classify as CL
         res = CL.register_custom_topic(args.tag, _split_csv(args.keywords))
-        C.sync_snapshot(cwd)
-        _print_out(res)
-        return 0
+        C.sync_snapshot(cwd); _print_out(res); return 0
     if action == "proposals":
         import _proposals as P
-        _print_out(P.proposals_report(cwd=cwd, status=args.status))
-        return 0
+        _print_out(P.proposals_report(cwd=cwd, status=args.status)); return 0
     if action == "approve-proposal":
         import _proposals as P
         nf = _parse_negative_fixtures(getattr(args, "negative_fixtures", ""), getattr(args, "negative_fixture", None))
@@ -410,24 +378,27 @@ def cmd_govern(args: argparse.Namespace) -> int:
             unless_regex=getattr(args, "unless_regex", ""), alert_regex=getattr(args, "alert_regex", ""),
             negative_fixtures=nf or None,
         )
-        _print_out(res)
-        return 0 if res.get("ok") else 1
+        _print_out(res); return 0 if res.get("ok") else 1
     if action == "reject-proposal":
         import _proposals as P
         res = P.reject_proposal(args.id, cwd=cwd, reason=getattr(args, "reason", ""))
-        _print_out(res)
-        return 0 if res.get("ok") else 1
+        _print_out(res); return 0 if res.get("ok") else 1
     if action == "report-false-block":
         import _proposals as P
         res = P.record_false_block(args.rule_id, cwd=cwd, note=getattr(args, "note", ""))
-        _print_out(res)
-        return 0 if res.get("ok") else 1
+        _print_out(res); return 0 if res.get("ok") else 1
     if action == "undo-feedback":
         import _retrospect as R
         eff_sid = C.resolve_session_id(args.session_id, cwd=cwd) if args.session_id else ""
         res = R.undo_feedback(session_id=eff_sid, episode_id=args.episode_id, cwd=cwd)
-        _print_out(res)
-        return 0 if res.get("ok") else 1
+        _print_out(res); return 0 if res.get("ok") else 1
+    if action in ("confirm-feedback", "dismiss-feedback"):
+        import _retrospect as R
+        res = R.resolve_pending_confirmation(
+            action="confirm" if action == "confirm-feedback" else "dismiss",
+            session_id=C.resolve_session_id(args.session_id, cwd=cwd), cwd=cwd,
+        )
+        _print_out(res); return 0 if res.get("ok") else 1
     return 1
 
 
@@ -448,9 +419,15 @@ def cmd_bundle(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     import argparse
 
-    def _finish(sp: argparse.ArgumentParser, func: Any, *, with_cwd: bool = True) -> argparse.ArgumentParser:
-        if with_cwd:
-            sp.add_argument("--cwd", default="")
+    def _add(
+        parent: Any, name: str, func: Any, *, strs: Sequence[str] = (),
+        reqs: Sequence[str] = (), flags: Sequence[str] = (), with_cwd: bool = True,
+    ) -> argparse.ArgumentParser:
+        sp = parent.add_parser(name)
+        for fl in strs: sp.add_argument(fl, default="")
+        for fl in reqs: sp.add_argument(fl, required=True)
+        for fl in flags: sp.add_argument(fl, action="store_true")
+        if with_cwd: sp.add_argument("--cwd", default="")
         sp.add_argument("--json", action="store_true")
         sp.set_defaults(func=func)
         return sp
@@ -458,90 +435,40 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="muse_rsi_cli.py", description="Muse-RSI offline personal assistant CLI")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sp = _finish(sub.add_parser("init"), cmd_init)
-    sp.add_argument("--persistent-root", default="")
-
-    sp = _finish(sub.add_parser("preflight"), cmd_preflight)
-    for fl in ("--session-id", "--turn-id", "--prompt", "--bucket"):
-        sp.add_argument(fl, default="")
-    sp.add_argument("--top-k", type=int, default=3)
-
-    sp = _finish(sub.add_parser("gate"), cmd_gate)
-    for fl in ("--files", "--exempt-files", "--reply", "--tool-outputs", "--bucket", "--topic-tags"):
-        sp.add_argument(fl, default="")
-
-    sp = _finish(sub.add_parser("log"), cmd_log)
-    for fl in ("--session-id", "--turn-id", "--prompt", "--reply", "--tool-outputs", "--files", "--bucket", "--exempt-files"):
-        sp.add_argument(fl, default="")
-    sp.add_argument("--scheduled", action="store_true")
-    sp.add_argument("--skip-gate", action="store_true")
-
-    sp = _finish(sub.add_parser("feedback"), cmd_feedback)
-    sp.add_argument("--signal", required=True, choices=["accuracy_pushback", "style_rework", "explicit_satisfaction", "undo"])
-    for fl in ("--session-id", "--note", "--card-id", "--episode-id"):
-        sp.add_argument(fl, default="")
-
-    sp = _finish(sub.add_parser("retrospect"), cmd_retrospect)
-    sp.add_argument("--auto", action="store_true")
+    _add(sub, "init", cmd_init, strs=("--persistent-root",))
+    _add(sub, "preflight", cmd_preflight, strs=("--session-id", "--turn-id", "--prompt", "--bucket")).add_argument("--top-k", type=int, default=3)
+    _add(sub, "gate", cmd_gate, strs=("--files", "--exempt-files", "--reply", "--tool-outputs", "--bucket", "--topic-tags"))
+    _add(sub, "log", cmd_log, strs=("--session-id", "--turn-id", "--prompt", "--reply", "--tool-outputs", "--files", "--bucket", "--exempt-files"), flags=("--scheduled", "--skip-gate"))
+    _add(sub, "feedback", cmd_feedback, strs=("--session-id", "--note", "--card-id", "--episode-id")).add_argument(
+        "--signal", required=True, choices=["accuracy_pushback", "style_rework", "explicit_satisfaction", "undo", "confirm", "dismiss"],
+    )
+    _add(sub, "retrospect", cmd_retrospect, flags=("--auto",))
 
     gov_sub = sub.add_parser("govern").add_subparsers(dest="govern_action", required=True)
     for act in ("status", "rules", "migrate"):
-        _finish(gov_sub.add_parser(act), cmd_govern)
-    _finish(gov_sub.add_parser("audit"), cmd_govern).add_argument("--auto-migrate", action="store_true")
-    _finish(gov_sub.add_parser("selftest"), cmd_govern, with_cwd=False)
-
-    sp = _finish(gov_sub.add_parser("list"), cmd_govern)
-    sp.add_argument("--dimension", default="")
-    sp.add_argument("--status", default="")
-
-    sp = _finish(gov_sub.add_parser("add"), cmd_govern)
-    sp.add_argument("--dimension", required=True, choices=["PREF", "FACT", "TOPIC"])
-    sp.add_argument("--title", required=True)
-    sp.add_argument("--rule", required=True)
-    for fl in ("--id", "--topic-tags", "--deliverable-types", "--keywords"):
-        sp.add_argument(fl, default="")
-    sp.add_argument("--non-guardable", action="store_true")
-
-    _finish(gov_sub.add_parser("retire"), cmd_govern).add_argument("--id", required=True)
-
-    sp = _finish(gov_sub.add_parser("add-rule"), cmd_govern)
+        _add(gov_sub, act, cmd_govern)
+    _add(gov_sub, "audit", cmd_govern, flags=("--auto-migrate",))
+    _add(gov_sub, "selftest", cmd_govern, with_cwd=False)
+    _add(gov_sub, "list", cmd_govern, strs=("--dimension", "--status"))
+    _add(gov_sub, "add", cmd_govern, reqs=("--title", "--rule"), strs=("--id", "--topic-tags", "--deliverable-types", "--keywords"), flags=("--non-guardable",)).add_argument("--dimension", required=True, choices=["PREF", "FACT", "TOPIC"])
+    _add(gov_sub, "retire", cmd_govern, reqs=("--id",))
+    sp = _add(gov_sub, "add-rule", cmd_govern, reqs=("--title", "--trigger-regex"), strs=("--id", "--unless-regex", "--alert-regex", "--topic-tags", "--deliverable-types", "--reason"))
     sp.add_argument("--dimension", default="FACT", choices=["FACT", "TOPIC"])
-    sp.add_argument("--title", required=True)
-    sp.add_argument("--trigger-regex", required=True)
-    for fl in ("--id", "--unless-regex", "--alert-regex", "--topic-tags", "--deliverable-types", "--reason"):
-        sp.add_argument(fl, default="")
     sp.add_argument("--negative-fixture", action="append", default=[])
-
-    sp = _finish(gov_sub.add_parser("add-topic"), cmd_govern)
-    sp.add_argument("--tag", required=True)
-    sp.add_argument("--keywords", required=True)
-
-    _finish(gov_sub.add_parser("proposals"), cmd_govern).add_argument("--status", default="")
-
-    sp = _finish(gov_sub.add_parser("approve-proposal"), cmd_govern)
-    sp.add_argument("--id", required=True)
-    for fl in ("--trigger-regex", "--unless-regex", "--alert-regex", "--negative-fixtures"):
-        sp.add_argument(fl, default="")
-    sp.add_argument("--negative-fixture", action="append", default=[])
-
-    sp = _finish(gov_sub.add_parser("reject-proposal"), cmd_govern)
-    sp.add_argument("--id", required=True)
-    sp.add_argument("--reason", default="")
-
-    sp = _finish(gov_sub.add_parser("report-false-block"), cmd_govern)
-    sp.add_argument("--rule-id", required=True)
-    sp.add_argument("--note", default="")
-
-    sp = _finish(gov_sub.add_parser("undo-feedback"), cmd_govern)
-    sp.add_argument("--session-id", default="")
-    sp.add_argument("--episode-id", default="")
+    _add(gov_sub, "add-topic", cmd_govern, reqs=("--tag", "--keywords"))
+    _add(gov_sub, "proposals", cmd_govern, strs=("--status",))
+    _add(gov_sub, "approve-proposal", cmd_govern, reqs=("--id",), strs=("--trigger-regex", "--unless-regex", "--alert-regex", "--negative-fixtures")).add_argument("--negative-fixture", action="append", default=[])
+    _add(gov_sub, "reject-proposal", cmd_govern, reqs=("--id",), strs=("--reason",))
+    _add(gov_sub, "report-false-block", cmd_govern, reqs=("--rule-id",), strs=("--note",))
+    _add(gov_sub, "undo-feedback", cmd_govern, strs=("--session-id", "--episode-id"))
+    for act in ("confirm-feedback", "dismiss-feedback"):
+        _add(gov_sub, act, cmd_govern, strs=("--session-id",))
 
     bun_sub = sub.add_parser("bundle").add_subparsers(dest="bundle_action", required=True)
-    _finish(bun_sub.add_parser("export"), cmd_bundle).add_argument("--out", required=True)
-    sp = _finish(bun_sub.add_parser("import"), cmd_bundle)
+    _add(bun_sub, "export", cmd_bundle, reqs=("--out",))
+    sp = _add(bun_sub, "import", cmd_bundle, flags=("--skip-invalid-rules",))
     sp.add_argument("--in", dest="inp", required=True)
     sp.add_argument("--mode", default="merge", choices=["merge", "replace"])
-    sp.add_argument("--skip-invalid-rules", action="store_true")
     return p
 
 

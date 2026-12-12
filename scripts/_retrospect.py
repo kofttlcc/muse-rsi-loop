@@ -1,4 +1,4 @@
-"""3-State Turn Ledger, Pre-Files Diff, Preflight, Stop/Log & Feedback Undo for muse-rsi-loop v1.2.0.
+"""3-State Turn Ledger, Pre-Files Diff, Preflight, Stop/Log & Feedback Undo for muse-rsi-loop v1.2.1.
 
 Keeps hot paths fast by never importing _guards, _doc_inspect, _proposals, _bundle, or _audit
 at top level, and exposing moved symbols via PEP 562 __getattr__ lazy forwarding.
@@ -20,6 +20,7 @@ import _core as C
 import _store as S
 
 PRE_FILES_TTL_SECONDS = 4 * 3600
+PENDING_CONFIRMATION_TTL_HOURS = 24
 MAX_ACTIVE_EPISODES = 500
 MAX_ARCHIVE_EPISODES = 2000
 SESSION_TTL_SECONDS = 14 * 86400
@@ -27,16 +28,9 @@ MAX_SCAN_ENTRIES = 5000
 UNSETTLED_STATES = frozenset({"PENDING_24H", "IN_CHAT_OBSERVATION", "UNVERIFIED_DEADLOCK_BYPASS"})
 
 
-def state_path() -> Path:
-    return C.data_dir() / "retrospect_state.json"
-
-
-def episodes_path() -> Path:
-    return C.data_dir() / "episodes.jsonl"
-
-
-def episodes_archive_path() -> Path:
-    return C.data_dir() / "episodes.archive.jsonl"
+def state_path() -> Path: return C.data_dir() / "retrospect_state.json"
+def episodes_path() -> Path: return C.data_dir() / "episodes.jsonl"
+def episodes_archive_path() -> Path: return C.data_dir() / "episodes.archive.jsonl"
 
 
 def _default_state() -> Dict[str, Any]:
@@ -48,27 +42,19 @@ def _default_state() -> Dict[str, Any]:
 
 
 def _normalize_loaded_state(raw: Dict[str, Any]) -> Dict[str, Any]:
-    st = _default_state()
-    st.update(raw)
-    st.update({
-        "schema_version": C.SCHEMA_VERSION, "version": C.VERSION,
-        "last_retrospect_at": str(st.get("last_retrospect_at") or ""),
-        "last_retrospect_auto": bool(st.get("last_retrospect_auto", False)),
-        "last_recovery_warning": str(st.get("last_recovery_warning") or ""),
-        "rule_metrics": dict(st["rule_metrics"]) if isinstance(st.get("rule_metrics"), dict) else {},
-    })
+    st = {**_default_state(), **raw, "schema_version": C.SCHEMA_VERSION, "version": C.VERSION,
+          "last_retrospect_at": str(raw.get("last_retrospect_at") or ""),
+          "last_retrospect_auto": bool(raw.get("last_retrospect_auto", False)),
+          "last_recovery_warning": str(raw.get("last_recovery_warning") or ""),
+          "rule_metrics": dict(raw["rule_metrics"]) if isinstance(raw.get("rule_metrics"), dict) else {}}
     sessions = st.get("sessions") if isinstance(st.get("sessions"), dict) else {}
-    now_ts = time.time()
-    norm_sessions: Dict[str, Dict[str, Any]] = {}
+    now_ts, norm_sessions = time.time(), {}
     for sid, sdata in sessions.items():
-        if not isinstance(sdata, dict):
-            continue
+        if not isinstance(sdata, dict): continue
         entry = dict(sdata)
-        if "updated_at_ts" not in entry or entry.get("updated_at_ts") is None:
-            try:
-                pre_ts = float(entry.get("pre_files_ts") or 0.0)
-            except (TypeError, ValueError):
-                pre_ts = 0.0
+        if entry.get("updated_at_ts") is None:
+            try: pre_ts = float(entry.get("pre_files_ts") or 0.0)
+            except (TypeError, ValueError): pre_ts = 0.0
             entry["updated_at_ts"] = pre_ts if pre_ts > 0.0 else now_ts
         norm_sessions[str(sid)] = entry
     st["sessions"] = norm_sessions
@@ -78,26 +64,54 @@ def _normalize_loaded_state(raw: Dict[str, Any]) -> Dict[str, Any]:
 def prune_expired_sessions(st: Dict[str, Any], now_epoch: Optional[float] = None) -> int:
     """Remove inactive sessions whose updated_at_ts (fallback pre_files_ts) exceeds 14d TTL."""
     sessions = st.get("sessions")
-    if not isinstance(sessions, dict):
-        return 0
-    now_ts = now_epoch if now_epoch is not None else time.time()
-    to_remove: List[str] = []
+    if not isinstance(sessions, dict): return 0
+    now_ts, to_remove = (now_epoch if now_epoch is not None else time.time()), []
     for sid, sess in sessions.items():
         if not isinstance(sess, dict):
             to_remove.append(str(sid))
             continue
-        if "updated_at_ts" not in sess and "pre_files_ts" not in sess:
-            continue
+        if "updated_at_ts" not in sess and "pre_files_ts" not in sess: continue
         raw_ts = sess.get("updated_at_ts") if sess.get("updated_at_ts") is not None else (sess.get("pre_files_ts") or 0.0)
-        try:
-            ts_val = float(raw_ts)
-        except (TypeError, ValueError):
-            ts_val = 0.0
-        if (now_ts - ts_val) > SESSION_TTL_SECONDS:
-            to_remove.append(str(sid))
-    for sid in to_remove:
-        sessions.pop(sid, None)
+        try: ts_val = float(raw_ts)
+        except (TypeError, ValueError): ts_val = 0.0
+        if (now_ts - ts_val) > SESSION_TTL_SECONDS: to_remove.append(str(sid))
+    for sid in to_remove: sessions.pop(sid, None)
     return len(to_remove)
+
+
+def _is_pending_confirmation_expired(pc: Any, now_dt: Any) -> bool:
+    if not isinstance(pc, dict): return False
+    if exp_s := str(pc.get("expires_at") or "").strip():
+        return (exp_dt := C.parse_iso(exp_s)) is not None and now_dt >= exp_dt
+    if ref_dt := C.parse_iso(str(pc.get("ts") or pc.get("at") or "").strip()):
+        return (now_dt - ref_dt).total_seconds() >= PENDING_CONFIRMATION_TTL_HOURS * 3600
+    return False
+
+
+def expire_stale_pending_confirmations(st: Dict[str, Any], episodes: Optional[List[Dict[str, Any]]] = None) -> int:
+    """Expire >24h pending_confirmation entries from sessions and matching target episodes."""
+    sessions = st.get("sessions")
+    if not isinstance(sessions, dict): return 0
+    has_sess = any(isinstance(s, dict) and isinstance(s.get("pending_confirmation"), dict) for s in sessions.values())
+    has_ep = bool(episodes) and any(isinstance(e, dict) and isinstance(e.get("pending_confirmation"), dict) for e in (episodes or ()))
+    if not has_sess and not has_ep: return 0
+    now_dt, expired_cnt, expired_eids, expired_turns = C.now_utc(), 0, set(), set()
+    for sid, sess in sessions.items():
+        if not isinstance(sess, dict) or not _is_pending_confirmation_expired(pc := sess.get("pending_confirmation"), now_dt):
+            continue
+        sess.pop("pending_confirmation", None)
+        expired_cnt += 1
+        if teid := str(pc.get("target_episode_id") or "").strip(): expired_eids.add(teid)
+        if tid := str(pc.get("turn_id") or "").strip(): expired_turns.add((str(sid), tid))
+    for ep in (episodes or ()):
+        if not isinstance(ep, dict): continue
+        ep_pc = ep.get("pending_confirmation")
+        ep_id, ep_sid = str(ep.get("episode_id") or "").strip(), str(ep.get("session_id") or "").strip()
+        ep_turn = str(ep_pc.get("turn_id") or "").strip() if isinstance(ep_pc, dict) else ""
+        matched = (ep_id and ep_id in expired_eids) or (ep_turn and (ep_sid, ep_turn) in expired_turns)
+        if (matched or _is_pending_confirmation_expired(ep_pc, now_dt)) and ep.pop("pending_confirmation", None) is not None and not matched:
+            expired_cnt += 1
+    return expired_cnt
 
 
 def load_state(payload_cwd: str = "") -> Dict[str, Any]:
@@ -108,21 +122,16 @@ def load_state(payload_cwd: str = "") -> Dict[str, Any]:
         if status == "corrupt" or (status == "ok" and (not isinstance(st, dict) or not isinstance(st.get("sessions"), dict))):
             C.restore_from_snapshot_if_needed(payload_cwd, force_artifacts={"retrospect_state"})
             st, status = C.load_json_strict(p, None)
-        if status == "ok" and isinstance(st, dict) and isinstance(st.get("sessions"), dict):
-            return _normalize_loaded_state(st)
-        return _default_state()
+        return _normalize_loaded_state(st) if (status == "ok" and isinstance(st, dict) and isinstance(st.get("sessions"), dict)) else _default_state()
 
 
 def save_state(st: Dict[str, Any]) -> None:
     out = dict(st) if isinstance(st, dict) else _default_state()
     out.update({"schema_version": C.SCHEMA_VERSION, "version": C.VERSION, "updated_at": C.now_iso()})
-    out.setdefault("last_retrospect_at", "")
-    out.setdefault("last_retrospect_auto", False)
-    out.setdefault("last_recovery_warning", "")
-    if not isinstance(out.get("rule_metrics"), dict):
-        out["rule_metrics"] = {}
-    if not isinstance(out.get("sessions"), dict):
-        out["sessions"] = {}
+    for k, d in (("last_retrospect_at", ""), ("last_retrospect_auto", False), ("last_recovery_warning", "")):
+        out.setdefault(k, d)
+    if not isinstance(out.get("rule_metrics"), dict): out["rule_metrics"] = {}
+    if not isinstance(out.get("sessions"), dict): out["sessions"] = {}
     C.atomic_write_json(state_path(), out, mode=0o600)
 
 
@@ -132,20 +141,17 @@ def load_episodes(payload_cwd: str = "") -> List[Dict[str, Any]]:
     rows, status = C._read_jsonl_strict(p)
     if status == "corrupt":
         C.restore_from_snapshot_if_needed(payload_cwd, force_artifacts={"episodes"})
-        rows, status = C._read_jsonl_strict(p)
+        rows, _ = C._read_jsonl_strict(p)
     return rows
 
 
 def _append_episodes_archive(overflow_rows: List[Dict[str, Any]]) -> None:
-    if not overflow_rows:
-        return
-    arch_p = episodes_archive_path()
-    existing: List[str] = []
+    if not overflow_rows: return
+    arch_p, existing = episodes_archive_path(), []
     try:
         if arch_p.is_file():
             existing = [ln.strip() for ln in arch_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-    except OSError:
-        existing = []
+    except OSError: pass
     new_lines = [json.dumps(C.redact_json_leaves(r), ensure_ascii=False) for r in overflow_rows if isinstance(r, dict)]
     combined = (existing + new_lines)[-MAX_ARCHIVE_EPISODES:]
     C.atomic_write_text(arch_p, ("\n".join(combined) + "\n") if combined else "", mode=0o600)
@@ -164,28 +170,18 @@ def save_episodes(rows: List[Dict[str, Any]]) -> None:
         overflow = settled[: len(settled) - len(kept_settled)]
         kept_ids = {id(r) for r in unsettled} | {id(r) for r in kept_settled}
         kept = [r for r in clean_rows if id(r) in kept_ids]
-    if overflow:
-        _append_episodes_archive(overflow)
+    if overflow: _append_episodes_archive(overflow)
     lines = [json.dumps(C.redact_json_leaves(r), ensure_ascii=False) for r in kept]
     C.atomic_write_text(episodes_path(), ("\n".join(lines) + "\n") if lines else "", mode=0o600)
 
 
-# ---------------------------------------------------------------------------
-# Configurable-Depth Pre-Files Fingerprint Snapshot & Diff (4h TTL)
-# ---------------------------------------------------------------------------
-
 def _resolve_scan_depth(max_depth: Optional[int], cfg: Dict[str, Any]) -> int:
-    if max_depth is not None:
-        return max(1, int(max_depth))
+    if max_depth is not None: return max(1, int(max_depth))
     if env_d := os.environ.get("MUSE_RSI_SCAN_DEPTH", "").strip():
-        try:
-            return max(1, int(env_d))
-        except ValueError:
-            pass
-    try:
-        return max(1, int(cfg.get("scan_depth") or 4))
-    except (TypeError, ValueError):
-        return 4
+        try: return max(1, int(env_d))
+        except ValueError: pass
+    try: return max(1, int(cfg.get("scan_depth") or 4))
+    except (TypeError, ValueError): return 4
 
 
 def snapshot_workspace_files(
@@ -306,13 +302,13 @@ def _find_target_episode(
 
 def _apply_feedback_to_latest_episode(
     *, session_id: str, signal: str, note: str, sess: Dict[str, Any], episodes: List[Dict[str, Any]],
-    episode_id: str = "", already_credited_ids: Optional[Set[str]] = None,
+    episode_id: str = "", target_episode_id: str = "", already_credited_ids: Optional[Set[str]] = None,
     extra_card_deltas: Optional[List[Dict[str, Any]]] = None, payload_cwd: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if signal not in ("accuracy_pushback", "style_rework", "explicit_satisfaction"):
         return None, None
 
-    target_ep = _find_target_episode(episodes, session_id, sess, episode_id)
+    target_ep = _find_target_episode(episodes, session_id, sess, (target_episode_id or episode_id or "").strip())
     prev_acc, prev_sty = int(sess.get("accuracy_streak") or 0), int(sess.get("style_streak") or 0)
     streak_strategy: Optional[str] = None
 
@@ -495,23 +491,13 @@ def undo_feedback(*, session_id: str = "", episode_id: str = "", cwd: str = "") 
             db["cards"] = [c for c in db["cards"] if c.get("id") != created_id]
             db_changed = db_changed or (len(db["cards"]) != before_len)
 
-        if db_changed:
-            S.save_db(db)
+        if db_changed: S.save_db(db)
         save_episodes(episodes)
         save_state(st)
 
     C.sync_snapshot(cwd)
-    return {
-        "ok": True,
-        "undone_episode_id": target_ep.get("episode_id"),
-        "restored_state": target_ep.get("state"),
-        "created_probation_card_removed": created_id or None,
-    }
+    return {"ok": True, "undone_episode_id": target_ep.get("episode_id"), "restored_state": target_ep.get("state"), "created_probation_card_removed": created_id or None}
 
-
-# ---------------------------------------------------------------------------
-# Idempotent Preflight & Stop/Log Entrypoints
-# ---------------------------------------------------------------------------
 
 def _maybe_settle_pending(cwd: str) -> None:
     """Lazy-import _proposals ONLY when episodes.jsonl actually contains PENDING_24H rows."""
@@ -520,16 +506,13 @@ def _maybe_settle_pending(cwd: str) -> None:
         if ep_p.is_file() and ep_p.stat().st_size > 0 and "PENDING_24H" in ep_p.read_text(encoding="utf-8", errors="replace"):
             import _proposals as P
             P.settle_pending_episodes(cwd)
-    except OSError:
-        return
+    except OSError: return
 
 
 def _resolve_cwd_str(cwd: str) -> str:
     eff = cwd or os.getcwd()
-    try:
-        return str(Path(eff).expanduser().resolve())
-    except Exception:
-        return str(eff)
+    try: return str(Path(eff).expanduser().resolve())
+    except Exception: return str(eff)
 
 
 def run_preflight(
@@ -556,6 +539,15 @@ def run_preflight(
     with C.file_lock():
         st = load_state(resolved_cwd)
         prune_expired_sessions(st)
+        episodes: Optional[List[Dict[str, Any]]] = None
+        episodes_dirty = False
+        if any(isinstance(s, dict) and isinstance(s.get("pending_confirmation"), dict) for s in st["sessions"].values()):
+            now_dt_chk = C.now_utc()
+            if any(isinstance(s, dict) and _is_pending_confirmation_expired(s.get("pending_confirmation"), now_dt_chk) for s in st["sessions"].values()):
+                episodes = load_episodes(resolved_cwd)
+                if expire_stale_pending_confirmations(st, episodes) > 0:
+                    episodes_dirty = True
+
         sess = st["sessions"].setdefault(session_id, {})
         sess["updated_at_ts"] = time.time()
 
@@ -570,6 +562,8 @@ def run_preflight(
         if sess.get("preflight_done_turn_id") == eff_turn_id and sess.get("preflight_cache_key") == cache_key and isinstance(sess.get("preflight_cached_result"), dict):
             cached = dict(sess["preflight_cached_result"])
             cached["idempotent_hit"] = True
+            if episodes_dirty and episodes is not None:
+                save_episodes(episodes)
             save_state(st)
             return cached
 
@@ -591,26 +585,42 @@ def run_preflight(
 
         streak_strategy: Optional[str] = None
         pending_confirmation: Optional[Dict[str, Any]] = None
+        is_low_conf_meta = (
+            fb.get("confidence") == "low"
+            and fb.get("meta_framed")
+            and str(fb.get("candidate_signal") or "neutral") != "neutral"
+        )
         need_fb = sess.get("feedback_applied_turn_id") != eff_turn_id and (
-            (fb.get("confidence") == "low" and fb.get("meta_framed"))
-            or (fb["signal"] != "neutral" and not fb["is_auto_retrospect"])
+            is_low_conf_meta or (fb["signal"] != "neutral" and not fb["is_auto_retrospect"])
         )
         if need_fb:
-            episodes = load_episodes(resolved_cwd)
-            if fb.get("confidence") == "low" and fb.get("meta_framed"):
+            if episodes is None:
+                episodes = load_episodes(resolved_cwd)
+            if is_low_conf_meta:
+                from datetime import timedelta
+                target_ep = _find_target_episode(episodes, session_id, sess)
+                if target_ep is None:
+                    target_ep = next((ep for ep in reversed(episodes) if ep.get("session_id") == session_id and ep.get("state") != "CHAT_EXEMPT"), None)
+                target_eid = str(target_ep.get("episode_id") or "") if target_ep is not None else ""
+                if isinstance(old_pc := sess.get("pending_confirmation"), dict):
+                    if (old_eid := str(old_pc.get("target_episode_id") or "").strip()) and old_eid != target_eid:
+                        for ep in episodes:
+                            if ep.get("episode_id") == old_eid and ep.pop("pending_confirmation", None) is not None:
+                                episodes_dirty = True
+                now_dt = C.now_utc()
+                now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                exp_str = (now_dt + timedelta(hours=PENDING_CONFIRMATION_TTL_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                clean_note = C.redact_secrets((fb.get("clean_text") or "")[:240])
                 pending_confirmation = {
-                    "turn_id": eff_turn_id, "candidate_signal": str(fb.get("candidate_signal") or "neutral"),
-                    "clean_text": C.redact_secrets((fb.get("clean_text") or "")[:240]), "at": C.now_iso(),
+                    "turn_id": eff_turn_id, "target_episode_id": target_eid,
+                    "candidate_signal": str(fb.get("candidate_signal") or "neutral"),
+                    "note": clean_note, "clean_text": clean_note,
+                    "ts": now_str, "at": now_str, "expires_at": exp_str,
                 }
-                sess["pending_confirmation"] = pending_confirmation
-                last_eid = str(sess.get("last_episode_id") or "")
-                target_ep = next(
-                    (ep for ep in reversed(episodes) if (last_eid and ep.get("episode_id") == last_eid) or (ep.get("session_id") == session_id and ep.get("state") != "CHAT_EXEMPT")),
-                    None,
-                )
+                sess["pending_confirmation"] = dict(pending_confirmation)
                 if target_ep is not None:
-                    target_ep["pending_confirmation"] = pending_confirmation
-                    save_episodes(episodes)
+                    target_ep["pending_confirmation"] = dict(pending_confirmation)
+                    episodes_dirty = True
             else:
                 retagged, streak_strategy = _apply_feedback_to_latest_episode(
                     session_id=session_id, signal=fb["signal"], note=fb["clean_text"],
@@ -618,7 +628,10 @@ def run_preflight(
                 )
                 sess["feedback_applied_turn_id"] = eff_turn_id
                 if retagged is not None:
-                    save_episodes(episodes)
+                    episodes_dirty = True
+
+        if episodes_dirty and episodes is not None:
+            save_episodes(episodes)
 
         topic_tags = CL.extract_topic_tags(fb["clean_text"] or prompt)
         proj_slug = C.project_slug_from_cwd(resolved_cwd)
@@ -648,23 +661,9 @@ def run_preflight(
 
 
 def _record_triggered_rule_metrics(st: Dict[str, Any], matched_rids: List[str]) -> None:
-    """Increment triggered_blocks counters in retrospect_state.json for matched guard rules (H3)."""
-    if not matched_rids:
-        return
-    rm_map = st.setdefault("rule_metrics", {})
-    if not isinstance(rm_map, dict):
-        rm_map = {}
-        st["rule_metrics"] = rm_map
-    now_str = C.now_iso()
+    """Increment triggered_blocks counters via single-source _core.update_rule_metric_entry."""
     for rid in dict.fromkeys(matched_rids):
-        entry = rm_map.get(rid)
-        if not isinstance(entry, dict):
-            entry = {"triggered_blocks": 0, "overturned_blocks": 0}
-            rm_map[rid] = entry
-        entry["triggered_blocks"] = int(entry.get("triggered_blocks") or 0) + 1
-        entry["overturned_blocks"] = int(entry.get("overturned_blocks") or 0)
-        entry["false_block_rate"] = round(entry["overturned_blocks"] / max(1, entry["triggered_blocks"]), 4)
-        entry["last_triggered_at"] = now_str
+        C.update_rule_metric_entry(st, rid, add_triggered=1)
 
 
 def run_stop_or_log(
@@ -785,16 +784,11 @@ def run_stop_or_log(
                 "pending_confirmation": None, "warnings": out_warnings,
             }
             if prev_ep is not None:
-                if prev_ep.get("credited"):
-                    ep_record["credited"] = True
-                if isinstance(prev_ep.get("attributed_card_ids"), dict):
-                    ep_record["attributed_card_ids"] = prev_ep["attributed_card_ids"]
-                if prev_ep.get("feedback_undo_token") is not None:
-                    ep_record["feedback_undo_token"] = prev_ep["feedback_undo_token"]
-                if prev_ep.get("pending_confirmation") is not None:
-                    ep_record["pending_confirmation"] = prev_ep["pending_confirmation"]
-                if prev_ep.get("state") in ("ACCURACY_PUSHBACK", "STYLE_REWORK", "SUCCESS_EXPLICIT"):
-                    ep_record["state"] = prev_ep["state"]
+                if prev_ep.get("credited"): ep_record["credited"] = True
+                if isinstance(prev_ep.get("attributed_card_ids"), dict): ep_record["attributed_card_ids"] = prev_ep["attributed_card_ids"]
+                if prev_ep.get("feedback_undo_token") is not None: ep_record["feedback_undo_token"] = prev_ep["feedback_undo_token"]
+                if prev_ep.get("pending_confirmation") is not None: ep_record["pending_confirmation"] = prev_ep["pending_confirmation"]
+                if prev_ep.get("state") in ("ACCURACY_PUSHBACK", "STYLE_REWORK", "SUCCESS_EXPLICIT"): ep_record["state"] = prev_ep["state"]
                 episodes[prev_idx] = ep_record
             else:
                 episodes.append(ep_record)
@@ -817,12 +811,60 @@ def run_stop_or_log(
     }
 
 
+def resolve_pending_confirmation(*, action: str, session_id: str, cwd: str = "") -> Dict[str, Any]:
+    """Confirm or dismiss an active unexpired pending_confirmation pinned to its target_episode_id."""
+    if action not in ("confirm", "dismiss"):
+        return {"ok": False, "error": f"Unsupported action: {action}"}
+    C.ensure_engine_bootstrapped(); C.restore_from_snapshot_if_needed(cwd); S.ensure_seeded(cwd)
+
+    expired_sync = False
+    with C.file_lock():
+        st, episodes = load_state(cwd), load_episodes(cwd)
+        expired_cnt = expire_stale_pending_confirmations(st, episodes)
+        sess = st["sessions"].get(session_id)
+        pc = sess.get("pending_confirmation") if isinstance(sess, dict) else None
+        if not isinstance(pc, dict):
+            if expired_cnt > 0:
+                save_episodes(episodes); save_state(st); expired_sync = True
+            out_res: Dict[str, Any] = {"ok": False, "error": "No active pending_confirmation for this session (missing or expired)."}
+        else:
+            target_eid = str(pc.get("target_episode_id") or "").strip()
+            cand_sig = str(pc.get("candidate_signal") or "neutral").strip()
+            pc_note = str(pc.get("note") or pc.get("clean_text") or "").strip()
+            target_ep = next((ep for ep in reversed(episodes) if ep.get("episode_id") == target_eid), None) if target_eid else _find_target_episode(episodes, session_id, sess)
+            if not target_eid and target_ep is not None: target_eid = str(target_ep.get("episode_id") or "")
+            sess.pop("pending_confirmation", None); sess["updated_at_ts"] = time.time()
+            if target_ep is not None: target_ep.pop("pending_confirmation", None)
+            if pc_turn := str(pc.get("turn_id") or "").strip():
+                for ep in episodes:
+                    if ep.get("session_id") == session_id and isinstance(ep.get("pending_confirmation"), dict) and ep["pending_confirmation"].get("turn_id") == pc_turn:
+                        ep.pop("pending_confirmation", None)
+            if action == "dismiss":
+                out_res = {"ok": True, "action": "dismiss", "session_id": session_id, "target_episode_id": target_eid, "dismissed_signal": pc.get("candidate_signal")}
+            else:
+                applied_ep, streak_strategy = _apply_feedback_to_latest_episode(
+                    session_id=session_id, signal=cand_sig, note=pc_note, sess=sess, episodes=episodes, target_episode_id=target_eid, payload_cwd=cwd,
+                )
+                if applied_ep is not None and not target_eid: target_eid = str(applied_ep.get("episode_id") or "")
+                out_res = {
+                    "ok": True, "action": "confirm", "session_id": session_id, "applied_signal": cand_sig,
+                    "target_episode_id": target_eid, "episode_id": applied_ep.get("episode_id") if applied_ep else (target_eid or None),
+                    "streak_strategy": streak_strategy,
+                }
+            save_episodes(episodes); save_state(st)
+
+    if out_res.get("ok") or expired_sync: C.sync_snapshot(cwd)
+    return out_res
+
+
 def record_explicit_feedback(
     *, session_id: str = "default", signal: str, note: str = "",
     card_id: str = "", episode_id: str = "", cwd: str = "",
 ) -> Dict[str, Any]:
     if signal == "undo":
         return undo_feedback(session_id=session_id, episode_id=episode_id, cwd=cwd)
+    if signal in ("confirm", "dismiss"):
+        return resolve_pending_confirmation(action=signal, session_id=session_id, cwd=cwd)
 
     C.ensure_engine_bootstrapped()
     C.restore_from_snapshot_if_needed(cwd)

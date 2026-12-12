@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UserPromptSubmit hook entrypoint for muse-rsi-loop v1.2.0 (fail-open, offline stdlib)."""
+"""UserPromptSubmit hook entrypoint for muse-rsi-loop v1.2.1 (fail-open, offline stdlib)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,10 @@ def _format_context(res: dict) -> str:
         for c in cards:
             lines.append(f"- [{c['id']} | {c['dimension']}] {c['title']} -> {c['rule']}")
     if res.get("pending_confirmation"):
-        lines.append("[待確認] 偵測到疑似討論／假設性問題，尚未自動記錄為退件；若需針對上一份成品返工，請明確指正。")
+        lines.append(
+            "[待確認] 偵測到疑似討論／假設性問題，尚未自動記錄為退件；"
+            "若確需對上一份成品返工，請明確指正或執行 `feedback --signal confirm`（誤判請執行 `feedback --signal dismiss`，24 小時後自動失效）。"
+        )
     if res.get("streak_strategy"):
         lines.append(str(res["streak_strategy"]))
     return "\n".join(lines)
@@ -47,21 +50,10 @@ def main() -> int:
             bucket=payload.get("bucket", ""),
             top_k=3,
         )
-        ctx = _format_context(res)
-        if not ctx:
+        if not (ctx := _format_context(res)):
             print("{}")
             return 0
-        print(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "UserPromptSubmit",
-                        "additionalContext": ctx,
-                    }
-                },
-                ensure_ascii=False,
-            )
-        )
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}}, ensure_ascii=False))
         return 0
     except Exception:
         print("{}")

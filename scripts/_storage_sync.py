@@ -1,4 +1,4 @@
-"""Engine bootstrap, snapshot sync/restore & lossless schema migration for muse-rsi-loop v1.2.0."""
+"""Engine bootstrap, snapshot sync/restore & lossless schema migration for muse-rsi-loop v1.2.1."""
 
 from __future__ import annotations
 
@@ -21,15 +21,10 @@ _RESTORED_OK_DIRS = C._RESTORED_OK_DIRS
 
 
 def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except Exception:
-        return True
+    if pid <= 0: return False
+    try: os.kill(pid, 0); return True
+    except ProcessLookupError: return False
+    except Exception: return True
 
 
 def _read_lock_holder(path_str: str) -> Tuple[int, float, int]:
@@ -37,8 +32,7 @@ def _read_lock_holder(path_str: str) -> Tuple[int, float, int]:
         st = os.stat(path_str)
         with open(path_str, "r", encoding="utf-8", errors="replace") as fh:
             parts = fh.read().strip().split(":", 1)
-        pid = int(parts[0]) if parts and parts[0].isdigit() else -1
-        return pid, (float(parts[1]) if len(parts) > 1 else st.st_mtime), st.st_ino
+        return (int(parts[0]) if parts and parts[0].isdigit() else -1), (float(parts[1]) if len(parts) > 1 else st.st_mtime), st.st_ino
     except Exception:
         return -1, 0.0, -1
 
@@ -48,10 +42,8 @@ def _try_unlink_same_inode(path_str: str, old_ino: int) -> bool:
         if old_ino < 0 or os.stat(path_str).st_ino == old_ino:
             os.unlink(path_str)
             return True
-    except FileNotFoundError:
-        return True
-    except OSError:
-        pass
+    except FileNotFoundError: return True
+    except OSError: pass
     return False
 
 
@@ -60,10 +52,8 @@ def _oexcl_acquire(target_str: str, eff_stale: float, eff_timeout: float) -> Tup
     while True:
         try:
             fd = os.open(oexcl_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                os.write(fd, my_token.encode("ascii", errors="replace"))
-            finally:
-                os.close(fd)
+            try: os.write(fd, my_token.encode("ascii", errors="replace"))
+            finally: os.close(fd)
             return oexcl_str, my_token
         except FileExistsError:
             holder_pid, holder_ts, old_ino = _read_lock_holder(oexcl_str)
@@ -86,22 +76,17 @@ def quarantine_corrupt_file(path: Path) -> Optional[Path]:
     """Move or copy a corrupt file to <name>.corrupt.<epoch> with 0o600 permissions."""
     p = Path(path)
     try:
-        if not p.exists():
-            return None
-    except OSError:
-        return None
+        if not p.exists(): return None
+    except OSError: return None
     epoch, counter = int(time.time()), 0
     dest = p.with_name(f"{p.name}.corrupt.{epoch}")
     while dest.exists():
         counter += 1
         dest = p.with_name(f"{p.name}.corrupt.{epoch}.{counter}")
-    try:
-        os.replace(p, dest)
+    try: os.replace(p, dest)
     except OSError:
-        try:
-            shutil.copyfile(p, dest)
-        except OSError:
-            return None
+        try: shutil.copyfile(p, dest)
+        except OSError: return None
     with contextlib.suppress(OSError):
         os.chmod(dest, 0o600)
     return dest
@@ -112,16 +97,13 @@ def quarantine_corrupt_file(path: Path) -> Optional[Path]:
 # ---------------------------------------------------------------------------
 
 def _collect_runtime_file_stats(root: Path) -> Dict[str, List[int]]:
-    return C._collect_runtime_file_stats(root)
+    return C._compute_runtime_manifest(root)["file_stats"]
 
 
 def _walk_clean_rel_files(base: Path, *, skip_names: Set[str] = frozenset()) -> List[Path]:
     rels: List[Path] = []
     for r, dirs, files in os.walk(base, followlinks=False):
-        dirs[:] = sorted(
-            d for d in dirs
-            if d not in ("__pycache__", ".git") and not os.path.islink(Path(r) / d)
-        )
+        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git") and not os.path.islink(Path(r) / d))
         for name in sorted(files):
             if name.endswith((".pyc", ".pyo")) or name == ".DS_Store" or name in skip_names:
                 continue
@@ -132,49 +114,24 @@ def _walk_clean_rel_files(base: Path, *, skip_names: Set[str] = frozenset()) -> 
 
 
 def compute_tree_manifest(root: Path) -> Dict[str, Any]:
-    """Compute deterministic SHA-256 manifest across runtime whitelist items."""
-    h = hashlib.sha256()
-    file_hashes: Dict[str, str] = {}
-    rel_paths: List[Path] = []
-    for item in C.WHITELIST_RUNTIME_TOP_ITEMS:
-        p = root / item
-        if os.path.islink(p) or not p.exists():
-            continue
-        if p.is_file():
-            rel_paths.append(Path(item))
-        elif p.is_dir():
-            rel_paths.extend(Path(item) / rel for rel in _walk_clean_rel_files(p))
-
-    for rel in sorted(rel_paths, key=lambda x: x.as_posix()):
-        rel_posix = rel.as_posix()
-        raw = (root / rel).read_bytes()
-        file_hashes[rel_posix] = hashlib.sha256(raw).hexdigest()
-        h.update(rel_posix.encode("utf-8"))
-        h.update(b"\x00")
-        h.update(raw)
-        h.update(b"\x00")
-
-    return {"manifest_sha256": h.hexdigest(), "file_count": len(file_hashes), "files": file_hashes}
+    """Delegate deterministic SHA-256 manifest computation to _core._compute_runtime_manifest."""
+    m = C._compute_runtime_manifest(root, include_file_hashes=True)
+    return {"manifest_sha256": m["manifest_sha256"], "file_count": m["file_count"], "files": m["files"]}
 
 
 def _compute_dir_sha256(dir_path: Path) -> str:
     h = hashlib.sha256()
     if not dir_path.is_dir():
         return h.hexdigest()
-    rels = _walk_clean_rel_files(dir_path, skip_names={".muse_rsi_skill_stamp.json"})
-    for rel in sorted(rels, key=lambda x: x.as_posix()):
-        h.update(rel.as_posix().encode("utf-8"))
-        h.update(b"\x00")
-        h.update((dir_path / rel).read_bytes())
-        h.update(b"\x00")
+    for rel in sorted(_walk_clean_rel_files(dir_path, skip_names={".muse_rsi_skill_stamp.json"}), key=lambda x: x.as_posix()):
+        h.update(rel.as_posix().encode("utf-8") + b"\x00" + (dir_path / rel).read_bytes() + b"\x00")
     return h.hexdigest()
 
 
 def _clean_copy_dir(src_dir: Path, dst_dir: Path, *, set_exec_scripts: bool = False) -> None:
     dst_dir.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = dst_dir.parent / f".{dst_dir.name}.tmp.{os.getpid()}.{time.monotonic_ns()}"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
         for rel in _walk_clean_rel_files(src_dir):
@@ -185,14 +142,49 @@ def _clean_copy_dir(src_dir: Path, dst_dir: Path, *, set_exec_scripts: bool = Fa
                 with contextlib.suppress(OSError):
                     os.chmod(df, 0o755)
         if dst_dir.exists() or os.path.islink(dst_dir):
-            if os.path.islink(dst_dir) or dst_dir.is_file():
-                dst_dir.unlink()
-            else:
-                shutil.rmtree(dst_dir)
+            dst_dir.unlink() if (os.path.islink(dst_dir) or dst_dir.is_file()) else shutil.rmtree(dst_dir)
         os.replace(tmp_dir, dst_dir)
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
+
+
+def _backup_custom_skill_if_needed(
+    target_skill_dir: Path, skill_name: str, incoming_sha: str, deploy_stamp_sha: str = "",
+) -> Optional[str]:
+    """3-way hash guard: back up user-customized target skill dir (0o700, keep newest 5) before overwrite."""
+    if os.path.islink(target_skill_dir) or not target_skill_dir.is_dir():
+        return None
+    if not _walk_clean_rel_files(target_skill_dir, skip_names={".muse_rsi_skill_stamp.json"}):
+        return None
+    existing_sha = _compute_dir_sha256(target_skill_dir)
+    local_stamp = C.load_json(target_skill_dir / ".muse_rsi_skill_stamp.json", None)
+    target_local_sha = str(local_stamp.get("sha256") or "").strip() if isinstance(local_stamp, dict) else ""
+    if existing_sha in ({incoming_sha, target_local_sha, deploy_stamp_sha} - {""}):
+        return None
+
+    backups_root = C.data_dir() / "backups"
+    if os.path.islink(backups_root):
+        return None
+    backups_root.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(backups_root, 0o700)
+    safe_name = C._sanitize_slug(skill_name)
+    sec, us = divmod(time.time_ns() // 1_000, 1_000_000)
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(sec))
+    bdir = backups_root / f"skill_{safe_name}_{ts}_{us:06d}"
+    seq = 1
+    while bdir.exists() or os.path.islink(bdir):
+        bdir = backups_root / f"skill_{safe_name}_{ts}_{us:06d}_{seq}"
+        seq += 1
+    _clean_copy_dir(target_skill_dir, bdir)
+    with contextlib.suppress(OSError):
+        os.chmod(bdir, 0o700)
+    prefix = f"skill_{safe_name}_"
+    baks = sorted((p for p in backups_root.iterdir() if not p.is_symlink() and p.is_dir() and p.name.startswith(prefix)), key=lambda p: p.name)
+    for old_bak in baks[:-5]:
+        shutil.rmtree(old_bak, ignore_errors=True)
+    return str(bdir)
 
 
 def sync_skill_stamps(src_root: Optional[Path] = None) -> Dict[str, Any]:
@@ -205,30 +197,28 @@ def sync_skill_stamps(src_root: Optional[Path] = None) -> Dict[str, Any]:
             if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
                 skill_hashes[entry.name] = _compute_dir_sha256(entry)
 
-    sandbox_active = bool(
-        os.environ.get("MUSE_RSI_DATA_DIR", "").strip()
-        or os.environ.get("MUSE_RSI_ENGINE_DIR", "").strip()
-    )
+    prev_deploy = C.load_json(C.data_dir() / "skill_deploy_stamp.json", None)
+    prev_hashes = prev_deploy.get("skills") if isinstance(prev_deploy, dict) and isinstance(prev_deploy.get("skills"), dict) else {}
+    sandbox_active = bool(os.environ.get("MUSE_RSI_DATA_DIR", "").strip() or os.environ.get("MUSE_RSI_ENGINE_DIR", "").strip())
     deployed_targets: List[str] = []
+    skill_backups: List[str] = []
     env_home = os.environ.get("HOME", "").strip()
     if not sandbox_active and env_home:
         home_path = Path(env_home).expanduser()
         cand_targets = [home_path / ".config" / "muse" / "skills"]
-        ws_skills = home_path / "workspace" / "skills"
-        if ws_skills.is_dir():
+        if (ws_skills := home_path / "workspace" / "skills").is_dir():
             cand_targets.append(ws_skills)
         for tgt_base in cand_targets:
             try:
                 tgt_base.mkdir(parents=True, exist_ok=True)
                 for sname, shash in skill_hashes.items():
                     s_dst = tgt_base / sname
+                    if bak := _backup_custom_skill_if_needed(s_dst, sname, shash, str(prev_hashes.get(sname) or "").strip()):
+                        skill_backups.append(bak)
                     _clean_copy_dir(skills_src / sname, s_dst)
                     C.atomic_write_json(
                         s_dst / ".muse_rsi_skill_stamp.json",
-                        {
-                            "schema_version": C.SCHEMA_VERSION, "version": C.VERSION,
-                            "skill": sname, "sha256": shash, "updated_at": C.now_iso(),
-                        },
+                        {"schema_version": C.SCHEMA_VERSION, "version": C.VERSION, "skill": sname, "sha256": shash, "updated_at": C.now_iso()},
                         mode=0o600, compact=True,
                     )
                 deployed_targets.append(str(tgt_base))
@@ -236,8 +226,8 @@ def sync_skill_stamps(src_root: Optional[Path] = None) -> Dict[str, Any]:
                 continue
 
     stamp_doc: Dict[str, Any] = {
-        "schema_version": C.SCHEMA_VERSION, "version": C.VERSION,
-        "source": str(root), "skills": skill_hashes, "targets": deployed_targets,
+        "schema_version": C.SCHEMA_VERSION, "version": C.VERSION, "source": str(root),
+        "skills": skill_hashes, "targets": deployed_targets, "backups": skill_backups,
         "sandbox_skipped_host_targets": sandbox_active, "updated_at": C.now_iso(),
     }
     C.atomic_write_json(C.data_dir() / "skill_deploy_stamp.json", stamp_doc, mode=0o600)
@@ -245,48 +235,46 @@ def sync_skill_stamps(src_root: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def do_engine_bootstrap(
-    src_root: Path,
-    dst_root: Path,
-    *,
-    stamp: Any = None,
-    has_core: bool = False,
-    cur_stats: Optional[Dict[str, List[int]]] = None,
+    src_root: Path, dst_root: Path, *, stamp: Any = None, has_core: bool = False,
+    cur_stats: Optional[Dict[str, List[int]]] = None, cur_manifest: Optional[Dict[str, Any]] = None,
+    auto_migrate: bool = True,
 ) -> Dict[str, Any]:
-    """Perform full whitelist copy to engine_dir, write stamp, sync skills, and migrate on version upgrade."""
+    """Perform full whitelist copy to engine_dir, write stamp, sync skills, and migrate old schemas."""
     src_root_str, dst_root_str = str(src_root), str(dst_root)
-    stamp_path = dst_root / ".engine_stamp.json"
-    skill_stamp_file = C.data_dir() / "skill_deploy_stamp.json"
+    stamp_path, dd = dst_root / ".engine_stamp.json", C.data_dir()
+    skill_stamp_file = dd / "skill_deploy_stamp.json"
 
-    if cur_stats is None:
-        cur_stats = _collect_runtime_file_stats(src_root)
-    manifest = compute_tree_manifest(src_root)
+    manifest = cur_manifest if isinstance(cur_manifest, dict) and "manifest_sha256" in cur_manifest else C._compute_runtime_manifest(src_root)
     current_sha = manifest["manifest_sha256"]
+    stats_map = manifest["file_stats"] if cur_stats is None else cur_stats
 
     if (
-        isinstance(stamp, dict)
-        and stamp.get("version") == C.VERSION
-        and stamp.get("source") == src_root_str
-        and stamp.get("manifest_sha256") == current_sha
-        and has_core
+        isinstance(stamp, dict) and stamp.get("version") == C.VERSION
+        and stamp.get("source") == src_root_str and stamp.get("manifest_sha256") == current_sha and has_core
     ):
-        stamp["file_stats"] = cur_stats
+        stamp["file_stats"] = stats_map
         C.atomic_write_json(stamp_path, stamp, mode=0o600, compact=True, sync=False, ensure_parent=False)
         if not os.path.isfile(str(skill_stamp_file)):
             sync_skill_stamps(src_root)
-        return {"bootstrapped": False, "engine_dir": dst_root_str, "cached": True}
+        mig_files: List[str] = []
+        if auto_migrate and _any_state_file_needs_migration(dd):
+            with contextlib.suppress(OSError):
+                mig_files = list(migrate_state_files(sync_snap=True, legacy_only=False).get("migrated_files") or [])
+        out_hit: Dict[str, Any] = {"bootstrapped": False, "engine_dir": dst_root_str, "cached": True}
+        if mig_files:
+            out_hit["migrated_files"] = mig_files
+        return out_hit
 
     prev_version = str(stamp.get("version") or "").strip() if isinstance(stamp, dict) else ""
-    is_version_upgrade = bool(prev_version) and prev_version != C.VERSION
+    stamp_missing_or_upgrade = (not isinstance(stamp, dict)) or (prev_version != C.VERSION)
+    has_existing_state = any((dd / f).is_file() for f in ("experience_db.json", "check_rules.json", "retrospect_state.json", "config.json"))
 
     for item in C.WHITELIST_RUNTIME_TOP_ITEMS:
         src_item, dst_item = src_root / item, dst_root / item
         if os.path.islink(src_item) or not src_item.exists():
             if dst_item.exists() or os.path.islink(dst_item):
                 with contextlib.suppress(OSError):
-                    if os.path.islink(dst_item) or dst_item.is_file():
-                        dst_item.unlink()
-                    else:
-                        shutil.rmtree(dst_item)
+                    dst_item.unlink() if (os.path.islink(dst_item) or dst_item.is_file()) else shutil.rmtree(dst_item)
             continue
         if src_item.is_dir():
             _clean_copy_dir(src_item, dst_item, set_exec_scripts=(item == "scripts"))
@@ -299,21 +287,22 @@ def do_engine_bootstrap(
 
     C.atomic_write_json(
         stamp_path,
-        {
-            "schema_version": C.SCHEMA_VERSION, "version": C.VERSION,
-            "source": src_root_str, "manifest_sha256": current_sha,
-            "file_count": manifest["file_count"], "file_stats": cur_stats,
-            "bootstrapped_at": C.now_iso(),
-        },
+        {"schema_version": C.SCHEMA_VERSION, "version": C.VERSION, "source": src_root_str,
+         "manifest_sha256": current_sha, "file_count": manifest["file_count"],
+         "file_stats": stats_map, "bootstrapped_at": C.now_iso()},
         mode=0o600, compact=True, sync=False, ensure_parent=False,
     )
     sync_skill_stamps(src_root)
 
-    if is_version_upgrade:
+    mig_files = []
+    if auto_migrate and ((stamp_missing_or_upgrade and has_existing_state) or _any_state_file_needs_migration(dd)):
         with contextlib.suppress(OSError):
-            migrate_state_files(sync_snap=True, legacy_only=False)
+            mig_files = list(migrate_state_files(sync_snap=True, legacy_only=False).get("migrated_files") or [])
 
-    return {"bootstrapped": True, "engine_dir": dst_root_str, "manifest_sha256": current_sha}
+    out_boot: Dict[str, Any] = {"bootstrapped": True, "engine_dir": dst_root_str, "manifest_sha256": current_sha}
+    if mig_files:
+        out_boot["migrated_files"] = mig_files
+    return out_boot
 
 
 # ---------------------------------------------------------------------------
@@ -409,57 +398,42 @@ def _load_artifact_or_prev(path: Path, prev_arts: Dict[str, Any], key: str, *, r
 
 def sync_snapshot(payload_cwd: str = "") -> Dict[str, Any]:
     """Backup state artifacts (secret-redacted) into .muse-rsi/snapshot.json with episode-fingerprint caching."""
-    dd = C.data_dir()
-    snap_dir, gitignore_path, snap_file = snapshot_paths(payload_cwd)
+    dd, pinfo = C.data_dir(), C.resolve_persistent_root_info(payload_cwd)
+    snap_dir = Path(pinfo["root"]) / ".muse-rsi"
+    gitignore_path, snap_file = snap_dir / ".gitignore", snap_dir / "snapshot.json"
     _ensure_hidden_snap_dir(snap_dir, gitignore_path)
 
     prev_snap, prev_status = C.load_json_strict(snap_file, None)
     prev_ok = prev_status == "ok" and isinstance(prev_snap, dict)
     prev_arts = prev_snap.get("artifacts") if (prev_ok and isinstance(prev_snap.get("artifacts"), dict)) else {}
 
-    ep_file = dd / "episodes.jsonl"
-    ep_fp: Optional[List[Any]] = None
-    ep_raw_bytes: Optional[bytes] = None
+    ep_file, ep_fp, ep_raw_bytes = dd / "episodes.jsonl", None, None
     with contextlib.suppress(OSError):
-        st_ep = ep_file.stat()
-        ep_raw_bytes = ep_file.read_bytes()
-        ep_fp = [
-            int(st_ep.st_mtime_ns),
-            int(st_ep.st_size),
-            int(st_ep.st_ino),
-            hashlib.sha256(ep_raw_bytes).hexdigest(),
-        ]
+        st_ep, ep_raw_bytes = ep_file.stat(), ep_file.read_bytes()
+        ep_fp = [int(st_ep.st_mtime_ns), int(st_ep.st_size), int(st_ep.st_ino), hashlib.sha256(ep_raw_bytes).hexdigest()]
 
     overflow_count = 0
     if prev_ok and ep_fp is not None and prev_snap.get("episodes_fingerprint") == ep_fp and isinstance(prev_arts.get("episodes"), list):
-        ep_rows = prev_arts["episodes"]
-        overflow_count = int(prev_snap.get("episodes_overflow_count") or 0)
+        ep_rows, overflow_count = prev_arts["episodes"], int(prev_snap.get("episodes_overflow_count") or 0)
     else:
-        if ep_raw_bytes is not None:
-            ep_rows, ep_st = _parse_jsonl_bytes_strict(ep_raw_bytes)
-        else:
-            ep_rows, ep_st = _read_jsonl_strict(ep_file)
+        ep_rows, ep_st = _parse_jsonl_bytes_strict(ep_raw_bytes) if ep_raw_bytes is not None else _read_jsonl_strict(ep_file)
         if ep_st == "corrupt" and isinstance(prev_arts.get("episodes"), list):
             ep_rows = prev_arts["episodes"]
             ep_fp = prev_snap.get("episodes_fingerprint") if prev_ok else None
             overflow_count = int(prev_snap.get("episodes_overflow_count") or 0) if prev_ok else 0
         elif ep_st == "missing" and isinstance(prev_arts.get("episodes"), list) and prev_arts["episodes"]:
-            ep_rows = prev_arts["episodes"]
-            ep_fp = None
+            ep_rows, ep_fp = prev_arts["episodes"], None
             overflow_count = int(prev_snap.get("episodes_overflow_count") or 0) if prev_ok else 0
         else:
             ep_rows, overflow_count = _cap_active_episodes(ep_rows, C.MAX_ACTIVE_EPISODES)
             ep_rows = C.redact_json_leaves(ep_rows)
 
     archived_count = _count_archive_lines(dd / "episodes.archive.jsonl") + overflow_count
-
     project_priors: Dict[str, Any] = {}
     prev_proj = prev_arts.get("project_priors") if isinstance(prev_arts.get("project_priors"), dict) else {}
-    proj_dir = dd / "projects"
-    if proj_dir.is_dir():
+    if (proj_dir := dd / "projects").is_dir():
         for p in sorted(proj_dir.iterdir()):
-            pf = p / "priors.json"
-            if p.is_dir() and pf.exists():
+            if p.is_dir() and (pf := p / "priors.json").exists():
                 loaded, pst = C.load_json_strict(pf, None)
                 if pst == "ok" and loaded is not None:
                     project_priors[p.name] = loaded
@@ -482,6 +456,7 @@ def sync_snapshot(payload_cwd: str = "") -> Dict[str, Any]:
 
     payload = {
         "schema_version": C.SCHEMA_VERSION, "version": C.VERSION, "updated_at": C.now_iso(),
+        "isolated_snapshot": bool(pinfo["isolated_snapshot"]),
         "episodes_fingerprint": ep_fp, "episodes_overflow_count": overflow_count,
         "episodes_archived_count": archived_count, "artifacts": redacted_small,
     }
@@ -489,6 +464,8 @@ def sync_snapshot(payload_cwd: str = "") -> Dict[str, Any]:
     return {
         "snapshot_path": str(snap_file), "project_count": len(project_priors),
         "episodes_count": len(ep_rows), "episodes_archived_count": archived_count,
+        "isolated_snapshot": bool(pinfo["isolated_snapshot"]),
+        "effective_persistent_root": pinfo["root"], "isolation_warning": pinfo["isolation_warning"],
     }
 
 
@@ -522,53 +499,34 @@ def _quarantine_forced_files(
             _record_recovery_warning_in_state(dd, msg_template.format(", ".join(corrupt_names)))
 
 
-def _restore_corrupt_or_forced(
-    dd_str: str,
-    payload_cwd: str = "",
-    force_artifacts: Optional[Set[str]] = None,
-) -> bool:
+def _restore_corrupt_or_forced(dd_str: str, payload_cwd: str = "", force_artifacts: Optional[Set[str]] = None) -> bool:
     """Full quarantine-aware snapshot restore for corrupt, partial, or forced recovery paths."""
-    dd = Path(dd_str)
-    exp_str = os.path.join(dd_str, "experience_db.json")
-    rules_str = os.path.join(dd_str, "check_rules.json")
-    state_str = os.path.join(dd_str, "retrospect_state.json")
-    exp_path, rules_path, state_path = Path(exp_str), Path(rules_str), Path(state_str)
-    forced = set(force_artifacts or ())
+    dd, forced = Path(dd_str), set(force_artifacts or ())
+    exp_str, rules_str, state_str = (os.path.join(dd_str, f) for f in ("experience_db.json", "check_rules.json", "retrospect_state.json"))
     _, _, snap_file = snapshot_paths(payload_cwd)
     art_paths = {
-        "experience_db": exp_path, "check_rules": rules_path, "retrospect_state": state_path,
+        "experience_db": Path(exp_str), "check_rules": Path(rules_str), "retrospect_state": Path(state_str),
         "episodes": dd / "episodes.jsonl", "custom_topics": dd / "custom_topics.json",
         "pending_proposals": dd / "pending_proposals.json", "config": dd / "config.json",
     }
-
     if not os.path.exists(str(snap_file)):
         if forced:
-            _quarantine_forced_files(
-                dd, art_paths, forced,
-                "Quarantined corrupt file(s) without snapshot ({}); falling back to seed/default.",
-            )
+            _quarantine_forced_files(dd, art_paths, forced, "Quarantined corrupt file(s) without snapshot ({}); falling back to seed/default.")
         return False
-
     snap, snap_status = C.load_json_strict(snap_file, None)
     if snap_status != "ok" or not isinstance(snap, dict) or not isinstance(snap.get("artifacts"), dict):
-        _quarantine_forced_files(
-            dd, art_paths, forced,
-            "Corrupt snapshot/state quarantined ({}); fallback to seed.", extra_path=snap_file,
-        )
+        _quarantine_forced_files(dd, art_paths, forced, "Corrupt snapshot/state quarantined ({}); fallback to seed.", extra_path=snap_file)
         return False
 
-    arts = snap["artifacts"]
+    arts, corrupt_names = snap["artifacts"], []
     restored_any = had_corrupt = config_restored = False
-    corrupt_names: List[str] = []
-
     with C.file_lock(dd / ".state.lock"):
         if force_artifacts is None and os.path.exists(exp_str) and os.path.exists(rules_str) and os.path.exists(state_str):
             _RESTORED_OK_DIRS.add(dd_str)
             return False
 
         for art_key in ("experience_db", "check_rules", "retrospect_state", "custom_topics", "pending_proposals", "config"):
-            target_path = art_paths[art_key]
-            snap_val = arts.get(art_key)
+            target_path, snap_val = art_paths[art_key], arts.get(art_key)
             exists_now = os.path.exists(str(target_path))
             if exists_now and (art_key in forced or C.load_json_strict(target_path, None)[1] == "corrupt"):
                 if quarantine_corrupt_file(target_path) is not None:
@@ -576,32 +534,24 @@ def _restore_corrupt_or_forced(
                 had_corrupt, exists_now = True, False
             if not exists_now and snap_val is not None:
                 C.atomic_write_json(target_path, snap_val, mode=0o600, compact=True, sync=False, ensure_parent=False)
-                restored_any = True
-                if art_key == "config":
-                    config_restored = True
+                restored_any, config_restored = True, config_restored or (art_key == "config")
 
-        ep_path = art_paths["episodes"]
-        ep_snap = arts.get("episodes")
-        ep_exists = os.path.exists(str(ep_path))
-        ep_corrupt = False
+        ep_path, ep_snap = art_paths["episodes"], arts.get("episodes")
+        ep_exists, ep_corrupt = os.path.exists(str(ep_path)), False
         if ep_exists and ("episodes" in forced or _read_jsonl_strict(ep_path)[1] == "corrupt"):
             if quarantine_corrupt_file(ep_path) is not None:
                 corrupt_names.append(ep_path.name)
-            had_corrupt = ep_corrupt = True
-            ep_exists = False
+            had_corrupt, ep_corrupt, ep_exists = True, True, False
         if not ep_exists and isinstance(ep_snap, list) and (ep_snap or ep_corrupt):
             lines = [json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in ep_snap if isinstance(r, dict)]
             C.atomic_write_text(ep_path, ("\n".join(lines) + "\n") if lines else "", mode=0o600, sync=False, ensure_parent=False)
             restored_any = True
 
-        proj_priors = arts.get("project_priors")
-        if isinstance(proj_priors, dict) and proj_priors:
+        if isinstance(proj_priors := arts.get("project_priors"), dict) and proj_priors:
             proj_base = os.path.join(dd_str, "projects")
             for slug, pdata in proj_priors.items():
-                if pdata is None:
-                    continue
-                safe_slug = C._sanitize_slug(str(slug))
-                pdir = os.path.join(proj_base, safe_slug)
+                if pdata is None: continue
+                pdir = os.path.join(proj_base, C._sanitize_slug(str(slug)))
                 pf = Path(pdir) / "priors.json"
                 pf_exists = os.path.exists(str(pf))
                 if pf_exists and ("project_priors" in forced or C.load_json_strict(pf, None)[1] == "corrupt"):
@@ -631,17 +581,12 @@ restore_from_snapshot_if_needed = C.restore_from_snapshot_if_needed
 # ---------------------------------------------------------------------------
 
 def _norm_bucket_list_lossless(raw_types: Any) -> List[str]:
-    if not isinstance(raw_types, list):
-        return []
+    if not isinstance(raw_types, list): return []
     out: List[str] = []
     for item in raw_types:
-        raw_s = str(item or "").strip()
-        if not raw_s:
-            continue
+        if not (raw_s := str(item or "").strip()): continue
         try:
-            norm = C.normalize_bucket(raw_s, allow_empty=True)
-            if norm:
-                out.append(norm)
+            if norm := C.normalize_bucket(raw_s, allow_empty=True): out.append(norm)
         except ValueError:
             out.append(raw_s)
     return list(dict.fromkeys(out))
@@ -660,84 +605,92 @@ def _norm_items_buckets_lossless(items: Any) -> List[Any]:
     return out
 
 
-def _needs_schema_migration(data: Any, *, legacy_only: bool, allow_list: bool = False) -> bool:
+def _needs_schema_migration(data: Any, *, legacy_only: bool = False, allow_list: bool = False) -> bool:
     if allow_list and isinstance(data, list):
         return True
     if not isinstance(data, dict):
         return False
+    sv = data.get("schema_version")
+    if sv is None:
+        return True
     if legacy_only:
-        return ("schema_version" not in data) or (data.get("schema_version") is None)
-    return data.get("schema_version") != C.SCHEMA_VERSION
+        return False
+    return type(sv) is int and 0 <= sv < C.SCHEMA_VERSION
 
 
-def migrate_state_files(payload_cwd: str = "", *, sync_snap: bool = True, legacy_only: bool = False) -> Dict[str, Any]:
-    """Losslessly migrate clean legacy/old-schema state files to SCHEMA_VERSION without touching corrupt files."""
+def _any_state_file_needs_migration(dd: Path) -> bool:
+    checks = (
+        ("experience_db.json", False, lambda d: isinstance(d, dict) and isinstance(d.get("cards"), list)),
+        ("check_rules.json", True, lambda d: isinstance(d, list) or (isinstance(d, dict) and isinstance(d.get("rules"), list))),
+        ("retrospect_state.json", False, lambda d: isinstance(d, dict) and isinstance(d.get("sessions"), dict)),
+        ("config.json", False, lambda d: isinstance(d, dict)),
+        ("custom_topics.json", False, lambda d: isinstance(d, dict)),
+        ("pending_proposals.json", False, lambda d: isinstance(d, dict)),
+    )
+    for fname, allow_list, valid_shape in checks:
+        data, st = C.load_json_strict(dd / fname, None)
+        if st == "ok" and valid_shape(data) and _needs_schema_migration(data, legacy_only=False, allow_list=allow_list):
+            return True
+    return False
+
+
+def migrate_state_files(
+    payload_cwd: str = "", *, sync_snap: bool = True, legacy_only: bool = False, refresh_skill_stamp: bool = False,
+) -> Dict[str, Any]:
+    """Losslessly migrate valid legacy/old-schema state files (0 <= schema_version < 2) without touching corrupt files."""
     dd = C.data_dir()
     migrated_files: List[str] = []
     now_str, now_ts = C.now_iso(), time.time()
     ver_meta = {"schema_version": C.SCHEMA_VERSION, "version": C.VERSION, "updated_at": now_str}
 
     with C.file_lock(dd / ".state.lock"):
-        # 1. experience_db.json (preserve unknown fields & never mask PREF.non_guardable=False)
         exp_p = dd / "experience_db.json"
         exp_data, exp_st = C.load_json_strict(exp_p, None)
-        if exp_st == "ok" and _needs_schema_migration(exp_data, legacy_only=legacy_only):
-            out_exp = dict(exp_data)
-            if isinstance(out_exp.get("cards"), list):
-                out_exp["cards"] = _norm_items_buckets_lossless(out_exp["cards"])
-            out_exp.update(ver_meta)
+        if exp_st == "ok" and isinstance(exp_data, dict) and isinstance(exp_data.get("cards"), list) and _needs_schema_migration(exp_data, legacy_only=legacy_only):
+            out_exp = {**exp_data, "cards": _norm_items_buckets_lossless(exp_data["cards"]), **ver_meta}
             C.atomic_write_json(exp_p, out_exp, mode=0o600)
             migrated_files.append("experience_db.json")
 
-        # 2. check_rules.json (supports legacy bare JSON list or valid dict with list 'rules')
         rules_p = dd / "check_rules.json"
         rules_data, rules_st = C.load_json_strict(rules_p, None)
-        valid_rules_shape = isinstance(rules_data, list) or (
-            isinstance(rules_data, dict) and isinstance(rules_data.get("rules"), list)
-        )
-        if rules_st == "ok" and valid_rules_shape and _needs_schema_migration(rules_data, legacy_only=legacy_only, allow_list=True):
+        valid_rules = isinstance(rules_data, list) or (isinstance(rules_data, dict) and isinstance(rules_data.get("rules"), list))
+        if rules_st == "ok" and valid_rules and _needs_schema_migration(rules_data, legacy_only=legacy_only, allow_list=True):
             out_rules: Dict[str, Any] = {} if isinstance(rules_data, list) else dict(rules_data)
             raw_rules: Any = rules_data if isinstance(rules_data, list) else out_rules["rules"]
             out_rules.update({**ver_meta, "rules": _norm_items_buckets_lossless(raw_rules)})
             C.atomic_write_json(rules_p, out_rules, mode=0o600)
             migrated_files.append("check_rules.json")
 
-        # 3. retrospect_state.json (normalize sessions[*].updated_at_ts losslessly)
         state_p = dd / "retrospect_state.json"
         state_data, state_st = C.load_json_strict(state_p, None)
-        if state_st == "ok" and _needs_schema_migration(state_data, legacy_only=legacy_only):
+        if state_st == "ok" and isinstance(state_data, dict) and isinstance(state_data.get("sessions"), dict) and _needs_schema_migration(state_data, legacy_only=legacy_only):
             out_st = dict(state_data)
-            if isinstance(out_st.get("sessions"), dict):
-                norm_sessions: Dict[str, Any] = {}
-                for sid, sdata in out_st["sessions"].items():
-                    if isinstance(sdata, dict):
-                        sd = dict(sdata)
-                        if "updated_at_ts" not in sd or sd.get("updated_at_ts") is None:
-                            try:
-                                pre_ts = float(sd.get("pre_files_ts") or 0.0)
-                            except (TypeError, ValueError):
-                                pre_ts = 0.0
-                            sd["updated_at_ts"] = pre_ts if pre_ts > 0.0 else now_ts
-                        norm_sessions[str(sid)] = sd
-                    else:
-                        norm_sessions[str(sid)] = sdata
-                out_st["sessions"] = norm_sessions
-            out_st.update(ver_meta)
+            norm_sessions: Dict[str, Any] = {}
+            for sid, sdata in out_st["sessions"].items():
+                if isinstance(sdata, dict):
+                    sd = dict(sdata)
+                    if sd.get("updated_at_ts") is None:
+                        try:
+                            pre_ts = float(sd.get("pre_files_ts") or 0.0)
+                        except (TypeError, ValueError):
+                            pre_ts = 0.0
+                        sd["updated_at_ts"] = pre_ts if pre_ts > 0.0 else now_ts
+                    norm_sessions[str(sid)] = sd
+                else:
+                    norm_sessions[str(sid)] = sdata
+            out_st.update({"sessions": norm_sessions, **ver_meta})
             C.atomic_write_json(state_p, out_st, mode=0o600)
             migrated_files.append("retrospect_state.json")
 
-        # 4. config.json (create default if absent unless legacy_only; preserve unknown keys)
         cfg_p = dd / "config.json"
         cfg_data, cfg_st = C.load_json_strict(cfg_p, None)
         if cfg_st == "missing" and not legacy_only:
             C.atomic_write_json(cfg_p, C._default_config(), mode=0o600)
             migrated_files.append("config.json")
         elif cfg_st == "ok" and _needs_schema_migration(cfg_data, legacy_only=legacy_only):
-            out_cfg = {**C._default_config(), **cfg_data, **ver_meta}
-            C.atomic_write_json(cfg_p, out_cfg, mode=0o600)
+            C.atomic_write_json(cfg_p, {**C._default_config(), **cfg_data, **ver_meta}, mode=0o600)
             migrated_files.append("config.json")
 
-        # 5. Optional state files
         for opt_name in ("custom_topics.json", "pending_proposals.json"):
             opt_p = dd / opt_name
             opt_data, opt_st = C.load_json_strict(opt_p, None)
@@ -745,7 +698,12 @@ def migrate_state_files(payload_cwd: str = "", *, sync_snap: bool = True, legacy
                 C.atomic_write_json(opt_p, {**opt_data, **ver_meta}, mode=0o600)
                 migrated_files.append(opt_name)
 
-        # 6. Refresh snapshot if any state migrated or snapshot itself has legacy/old schema_version
+        if refresh_skill_stamp:
+            st_doc, st_st = C.load_json_strict(dd / "skill_deploy_stamp.json", None)
+            if st_st != "ok" or not isinstance(st_doc, dict) or st_doc.get("version") != C.VERSION or st_doc.get("schema_version") != C.SCHEMA_VERSION:
+                sync_skill_stamps()
+                migrated_files.append("skill_deploy_stamp.json")
+
         if sync_snap:
             _, _, snap_file = snapshot_paths(payload_cwd)
             snap_data, snap_st = C.load_json_strict(snap_file, None)

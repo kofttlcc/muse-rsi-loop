@@ -41,6 +41,8 @@ sh ./install_on_muse.sh
 *說明*：
 - 若主機裝有 `muse` 指令列，腳本預設僅執行 `muse plugins validate` 與 `muse plugins install --scope user`（不自動執行 `muse plugins approve`）；僅於明確指定 `--auto-approve` 時才會自動核准。
 - 若無外掛管理指令（例如雲端工作區沙盒），腳本會將三大技能（`rsi-preflight`、`rsi-delivery-gate`、`rsi-retrospect`）原子清潔部署至自動發現目錄並寫入 `.muse_rsi_skill_stamp.json` 校驗印記，同時啟用零步驟本地引擎模式。
+- **自訂技能自動備份保護**：安裝腳本與背景同步覆寫既有的目標技能目錄（`~/.config/muse/skills/rsi-*` 或 `~/workspace/skills/rsi-*`）前，會採三方雜湊比對（現行目錄雜湊 vs 新版雜湊 vs 本地／部署印記雜湊）；若偵測到使用者曾自行修改過技能內容，會先將舊目錄自動備份至 `~/.muse-rsi/data/backups/`（權限 `0o700`，每個技能保留最新 5 份）再進行覆寫，絕不靜默遺失客製化設定。
+- **沙盒隔離保護（`MUSE_RSI_DATA_DIR`）**：當以環境變數 `MUSE_RSI_DATA_DIR` 指定獨立資料目錄且未另外指定 `MUSE_PERSISTENT_ROOT`（或 `config.json` 未綁定該資料目錄）時，快照會嚴格隔離於 `<MUSE_RSI_DATA_DIR>/.muse-rsi/snapshot.json`，絕不跨界讀寫真實工作區的 `.muse-rsi/snapshot.json`，亦不覆寫本機 `~/.muse-rsi/engine/`。
 
 ### 步驟 2：套用專案常駐守則（Project Instructions / Active Memory）
 
@@ -52,17 +54,18 @@ sh ./install_on_muse.sh
 2. **正式交出簡報（`.pptx`）、文件（`.docx`/`.md`）、試算表（`.xlsx`）、`.pdf`、`.svg` 或研究報告前**：執行
    `python3 -B ~/.muse-rsi/engine/scripts/muse_rsi_cli.py gate --cwd "$(pwd)" --reply "<結論摘要>" [--files "<檔案路徑逗號分隔>"] [--exempt-files "<可豁免檔案>"] --json`，
    接著以 `python3 -B ~/.muse-rsi/engine/scripts/muse_rsi_cli.py log --cwd "$(pwd)" --prompt "<任務摘要>" --reply "<結論摘要>" [--bucket "<標準任務桶>"] [--session-id "<會話ID>"] --json` 登錄本次交付（會自動執行段落拼接佔位符檢核、死圖不可編輯攔截與外部警報誠實把關）。
-3. **收到使用者退件批評、明確好評定稿、常駐習慣指示或需撤銷誤歸因回饋時**：執行
-   `python3 -B ~/.muse-rsi/engine/scripts/muse_rsi_cli.py feedback --cwd "$(pwd)" --signal "<accuracy_pushback|style_rework|explicit_satisfaction|undo>" --note "<使用者回饋>" [--session-id "<會話ID>"] --json`
-   記錄歸因與多輪返工突破鏈，或透過 `--signal undo` 單次原子撤銷最近一筆誤計歸因。
+3. **收到使用者退件批評、明確好評定稿、確認／忽略低信心待確認回饋，或需撤銷誤歸因回饋時**：執行
+   `python3 -B ~/.muse-rsi/engine/scripts/muse_rsi_cli.py feedback --cwd "$(pwd)" --signal "<accuracy_pushback|style_rework|explicit_satisfaction|confirm|dismiss|undo>" --note "<使用者回饋>" [--session-id "<會話ID>"] --json`
+   記錄歸因與多輪返工突破鏈；當系統將疑似假設性／元討論回饋標記為低信心待確認（`pending_confirmation`，有效期限 24 小時，逾期自動過期清除）時，可透過 `feedback --signal confirm|dismiss`（或 `govern confirm-feedback`／`govern dismiss-feedback`）正式確認或忽略，亦可透過 `--signal undo` 單次原子撤銷最近一筆誤計歸因。
 4. **查詢記憶健康、升級資料結構、註冊自訂專題、審批演化提案或回報護欄誤攔時**：
    - 健康檢核、資料遷移與雙重自檢：
-     - `govern status --json`（含提案核准率與護欄誤攔率摘要）
-     - `govern audit [--auto-migrate] --cwd "$(pwd)" --json`（預設唯讀健檢；僅於明確加上 `--auto-migrate` 時自動升級舊版資料結構）
+     - `govern status --json`（統一單一來源的提案核准率 `approved / (approved + rejected)`、護欄誤攔率與待確認回饋數摘要；其中 `triggered_blocks` 僅計入 `log`/`stop` 實際攔截次數，獨立 `gate` 呼叫維持嚴格唯讀）
+     - `govern audit [--auto-migrate] --cwd "$(pwd)" --json`（預設嚴格唯讀健檢；僅於明確加上 `--auto-migrate` 時安全無損遷移任何有效整數 `schema_version < 2` 之舊檔並補齊技能印記，仍嚴拒損壞或非法版本檔案）
      - `govern migrate --cwd "$(pwd)" --json`（主動將舊版記憶檔無損升級至最新結構並同步快照）
      - `govern selftest --json`
+   - 確認或忽略低信心待確認回饋：`govern confirm-feedback [--session-id "<會話ID>"] --json`、`govern dismiss-feedback [--session-id "<會話ID>"] --json`
    - 註冊自訂專題關鍵詞：`govern add-topic --tag "<專題代號>" --keywords "<詞1,詞2>" --json`
-   - 檢視與核准／退回演化提案：
+   - 檢視與核准／退回演化提案（遭退回之提案受 14 天冷卻期保護，須滿 14 天且累積新增證據後才會自動重開新版提案）：
      - `govern proposals --json`
      - `govern approve-proposal --id "<提案ID>" --json`
      - `govern reject-proposal --id "<提案ID>" --reason "<退回原因>" --json`
@@ -103,16 +106,16 @@ cd ./muse-rsi-loop
 sh ./install_on_muse.sh
 ```
 
-即使跳過執行安裝腳本，直接透過解壓目錄內的技能呼叫 `./scripts/muse_rsi_cli.py`，引擎內部熱路徑操作（快取自舉檢查約 `0.9 ms`、微虛擬機重置快照還原約 `1.6 ms`）皆可於 `< 5 ms` 內完成；單次 CLI 子程序執行中位數則為 `govern status` 約 `57 ms`、`preflight` 約 `97 ms`（含 Python 直譯器啟動與離線自舉檢查）。
+即使跳過執行安裝腳本，直接透過解壓目錄內的技能呼叫 `./scripts/muse_rsi_cli.py`，引擎內部熱路徑操作（含全 28 檔 SHA-256 內容校驗之自舉檢查約 `1.5 ms`、微虛擬機重置快照還原約 `1.6 ms`）皆可於 `< 5 ms` 內完成；單次 CLI 子程序執行中位數則維持 `govern status` `< 150 ms`、`preflight` `< 150 ms`（含 Python 直譯器啟動與離線自舉檢查）。
 
 ---
 
 ## 四、核心特色與設計原則
 
 - **100% 離線與純非開發定位**：僅使用 Python 3 標準庫，不需安裝第三方套件、不需連回任何外部伺服器，專注於簡報排版（`presentation`）、深度研究（`research_report`）、視覺看板（`visual_dashboard`）、定期追蹤（`scheduled_tracking`）與日常提案文書（`daily_proposal`）。
-- **微虛擬機重置瞬時自癒（引擎內操作 `< 5 ms`）**：記憶庫變更時自動脫敏鏡像至持久化目錄下的私密隱藏子目錄 `.muse-rsi/snapshot.json`（權限 `0o700`/`0o600` 並附 `.gitignore: *`，不污染一般成品資料夾），容器重啟後自動無感還原；支援 `config.json` 持久化根目錄綁定與頂層 500 筆活躍台帳封存滾動（`episodes.archive.jsonl`）。
+- **微虛擬機重置瞬時自癒與沙盒隔離（引擎內操作 `< 5 ms`）**：記憶庫變更時自動脫敏鏡像至持久化目錄下的私密隱藏子目錄 `.muse-rsi/snapshot.json`（權限 `0o700`/`0o600` 並附 `.gitignore: *`，不污染一般成品資料夾），容器重啟後自動無感還原；支援 `config.json` 持久化根目錄與資料目錄雙向綁定、頂層 500 筆活躍台帳封存滾動（`episodes.archive.jsonl`），以及 `MUSE_RSI_DATA_DIR` 嚴格快照與引擎隔離（不觸碰真實工作區快照與本機引擎），並於覆寫客製技能前自動備份至 `~/.muse-rsi/data/backups/`。
 - **段落拼接式辦公文件深度體檢**：針對 `.pptx`、`.docx`、`.xlsx` 執行段落級文字拼接並關聯 `.rels` 原生圖表頁，並支援 `.pdf` 串流文字層解壓掃描與 `.svg` 實體檢查，精準攔截碎裂 XML 佔位符、整頁死圖與文字框大面積重疊，零誤殺封面頁與舊檔。
-- **反記憶投毒、粵語／反諷防誤判與三態回合分流**：強制剝離外部貼文與網頁引用區塊（`<untrusted_...>`）後再分類使用者回饋，內建假設性討論護欄與單次 `undo` 撤銷機制；區分日常寒暄（`CHAT_EXEMPT`）、純對話長篇研究（`IN_CHAT_OBSERVATION`）與實質檔案／排程交付（`PENDING_24H`），遇外部工具登入過期或維護警報強制不豁免。
+- **反記憶投毒、粵語／反諷防誤判、可操作待確認與三態回合分流**：強制剝離外部貼文與網頁引用區塊（`<untrusted_...>`）後再分類使用者回饋，內建第三方假設與元討論護欄、24 小時自動過期的 `pending_confirmation`（支援 `confirm`/`dismiss`）與單次 `undo` 撤銷機制；區分日常寒暄（`CHAT_EXEMPT`）、純對話長篇研究（`IN_CHAT_OBSERVATION`）與實質檔案／排程交付（`PENDING_24H`），遇外部工具登入過期或維護警報強制不豁免。
 - **記憶備份與跨機器遷移（支援 `.zip` / `.json` 與 `--mode merge|replace`）**：隨時可執行以下命令匯出或匯入完整脫敏記憶包（匯入預設採用安全 `merge` 合併模式，不覆蓋本地活躍會話，並於異動前自動建立回滾備份）：
   ```sh
   python3 -B ~/.muse-rsi/engine/scripts/muse_rsi_cli.py bundle export --out ./muse-rsi-backup.zip --json
@@ -149,9 +152,10 @@ sh ./install_on_muse.sh
 | `v1.0.0` | `~125 ms` | `~121 ms` | 初版輕量架構 |
 | `v1.1.0` | `~193 ms` | `~191 ms` | 功能擴充後單體模組載入變重 |
 | `v1.2.0` | **`56.97 ms`** | **`96.85 ms`** | 模組拆分＋按需延遲載入＋純 `os.path` 熱路徑 |
+| `v1.2.1` | **`< 65 ms`** | **`< 110 ms`** | 全 28 檔 SHA-256 自舉校驗＋嚴格 `MUSE_RSI_DATA_DIR` 隔離＋CI 硬門檻把關 |
 
-- **引擎內部熱路徑實測（5 次中位數）**：快取命中自舉檢查 **`0.88 ms`**（門檻 `< 5 ms`）；微虛擬機清空重置後的 4 類狀態檔快照自癒還原 **`1.56 ms`**（門檻 `< 3 ms`）。
-- **公開倉庫 CI 容忍上限**：為相容共享雲端 CI 主機的效能波動，自動化驗證對單次 CLI 呼叫設定 **`300 ms`** 容忍上限；本機優化目標維持於 `< 150 ms`。
+- **引擎內部熱路徑實測（5 次中位數）**：含全 28 檔 SHA-256 內容雜湊校驗之快取命中自舉檢查 **`< 2.5 ms`**（門檻 `< 5 ms`）；微虛擬機清空重置後的 4 類狀態檔快照自癒還原 **`~1.6 ms`**（門檻 `< 3 ms`）。
+- **本機目標與 CI 硬性延遲門檻**：本機優化目標維持單次 CLI 呼叫 **`< 150 ms`**；自動化 CI 與本地延遲基準檢查採硬性斷言門檻——`govern status` 中位數 **`<= 150 ms`**、`preflight` 中位數 **`<= 180 ms`**，超過即直接阻斷發佈。
 
 ### 4. 適用與不適用情境
 

@@ -5,7 +5,7 @@ description: 交付研究報告、簡報（PPTX）、文件（DOCX）或試算�
 
 # 交貨質檢與回饋登錄（Delivery Gate）
 
-在正式向使用者交出簡報、研究報告、試算表或包含外部檢索結果的回覆前，請先執行交貨前把關腳本：
+在正式向使用者交出簡報、研究報告、試算表或包含外部檢索結果的回覆前，請先執行交貨前把關腳本（獨立 `gate` 呼叫嚴格唯讀，不寫入狀態檔亦不計入 `triggered_blocks` 統計；實際阻斷計數統一於 `log`／對話收尾把關時記錄）：
 
 ```sh
 CLI="../../scripts/muse_rsi_cli.py"
@@ -21,11 +21,13 @@ python3 -B "$CLI" log --cwd "$(pwd)" [--session-id "<會話ID>"] --bucket "<pres
 
 （`--bucket` 亦相容 `slides`/`report`/`dashboard`/`scheduled_brief`/`document` 等別名；省略 `--session-id` 時會依工作區自動生成穩定會話識別。）
 
-若使用者明確給予回饋（例如肯定成果、指出數據／排版問題，或要求撤銷誤計的最近一筆回饋），可執行登錄或單次撤銷：
+若使用者明確給予回饋（肯定成果、指出數據／排版問題），或需確認／忽略系統暫存的低信心待確認回饋（`pending_confirmation`，有效期限 24 小時，逾期自動失效清除），或要求撤銷誤計的最近一筆回饋，請執行：
 
 ```sh
-python3 -B "$CLI" feedback --cwd "$(pwd)" [--session-id "<會話ID>"] --signal <accuracy_pushback|style_rework|explicit_satisfaction|undo> --note "<回饋摘要>" [--episode-id "<回合ID>"] --json
+python3 -B "$CLI" feedback --cwd "$(pwd)" [--session-id "<會話ID>"] --signal <accuracy_pushback|style_rework|explicit_satisfaction|confirm|dismiss|undo> --note "<回饋摘要>" [--episode-id "<回合ID>"] --json
 ```
+
+（亦可改用 `govern confirm-feedback`／`govern dismiss-feedback` 指令直接處理有效 24 小時內的待確認回饋。）
 
 ## 把關紅線
 

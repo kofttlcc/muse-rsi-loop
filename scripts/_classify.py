@@ -1,4 +1,4 @@
-"""Hook payload extraction, anti-poisoning stripper & non-dev classification for muse-rsi-loop v1.2.0.
+"""Hook payload extraction, anti-poisoning stripper & non-dev classification for muse-rsi-loop v1.2.1.
 
 Provides:
 - Anti-poisoning <untrusted_...> content stripper
@@ -228,18 +228,10 @@ def extract_hook_payload(raw_stdin: str) -> Dict[str, Any]:
     )
 
     return {
-        "session_id": session_id,
-        "turn_id": turn_id,
-        "cwd": cwd,
-        "bucket": bucket,
-        "user_prompt": user_prompt,
-        "assistant_reply": assistant_reply,
-        "tool_outputs": "\n".join(tool_parts),
-        "stop_hook_active": stop_hook_active,
-        "files": explicit_files,
-        "is_scheduled": is_scheduled,
-        "is_auto_retrospect": is_auto_retrospect,
-        "raw": data,
+        "session_id": session_id, "turn_id": turn_id, "cwd": cwd, "bucket": bucket,
+        "user_prompt": user_prompt, "assistant_reply": assistant_reply, "tool_outputs": "\n".join(tool_parts),
+        "stop_hook_active": stop_hook_active, "files": explicit_files,
+        "is_scheduled": is_scheduled, "is_auto_retrospect": is_auto_retrospect, "raw": data,
     }
 
 
@@ -274,18 +266,29 @@ _SATISFACTION_NEGATION_RE = re.compile(
     r"|not\s+satisfied|not\s+approved)",
     re.I,
 )
+_THIRD_PARTY_HYPOTHETICAL_RE = re.compile(
+    r"(?:如果|假如|假設)(?:有人|客戶|老闆|老細|同事|對方)(?:問|質疑|投訴|話|說)",
+    re.I,
+)
 _META_DISCUSSION_RE = re.compile(
     r"(?:如何避免|怎麼防止|點樣避免|點先可以避免|點避免|討論一下|討論下|傾下|研究下"
     r"|係咩嚟|咩係|咩叫|什麼是|舉例來說|舉個例"
     r"|假設(?:例子|情況|遇到|出現)|假如(?:遇到|出現)|如果(?:出現|遇到)"
+    r"|(?:如果|假如|假設)(?:有人|客戶|老闆|老細|同事|對方)(?:問|質疑|投訴|話|說)"
     r"|(?:AI|大模型|模型|系統).{0,8}(?:點解|為什麼)?(?:會|會有|出現)"
     r"|(?:點解|為什麼).{0,8}(?:AI|大模型|模型).{0,8}(?:會|會有|出現))",
     re.I,
 )
 _DIRECT_CRITICISM_RE = re.compile(
-    r"(?:這份|呢份|你寫的|你寫嘅|你出嘅|你整嘅|你這輪|你份(?:報告|簡報|方案|表|圖)"
+    r"(?:這份|呢份|你寫的|你寫嘅|你出嘅|你整嘅|你這輪"
+    r"|你(?:今次|呢次|這次|剛才|頭先|上面)?(?:啲|的|份|個|頁|張)(?:報告|簡報|方案|數據|數字|數|資料|內容|排版|版面|圖表|結論|來源|出處|表|圖)"
+    r"|你(?:今次|呢次|這次)?(?:寫|做|整|出|算|計|查)?(?:錯晒|老作|流料|漏咗)"
     r"|(?:頭先|啱啱|剛才|上面|上一輪)(?:嗰份|那份|份|出嘅|寫嘅|整嘅|俾我嘅)"
     r"|第.{0,4}頁|呢頁|呢條數)",
+    re.I,
+)
+_IMPERATIVE_REWORK_RE = re.compile(
+    r"(?:^|[，,。！!；;]\s*)(?:唔該|麻煩|請)?(?:重新查過|重新核對|重寫過|重做過|改過佢|執過佢|重新整理過|換過晒|重整一次|查清楚先)(?:[，,。！!；;啦呀喇\s]|$)",
     re.I,
 )
 
@@ -329,49 +332,27 @@ def classify_user_feedback(user_text: str) -> Dict[str, Any]:
     clean = strip_untrusted_content(user_text)
     if is_auto or not clean:
         return {
-            "signal": "neutral",
-            "effective_signal": "neutral",
-            "candidate_signal": "neutral",
-            "confidence": "high",
-            "meta_framed": False,
-            "clean_text": clean,
-            "is_auto_retrospect": is_auto,
+            "signal": "neutral", "effective_signal": "neutral", "candidate_signal": "neutral",
+            "confidence": "high", "meta_framed": False, "clean_text": clean, "is_auto_retrospect": is_auto,
         }
 
-    has_acc = bool(_ACCURACY_PUSHBACK_RE.search(clean))
-    has_sty = bool(_STYLE_REWORK_RE.search(clean))
-    has_sat = bool(_EXPLICIT_SATISFACTION_RE.search(clean))
-    if has_sat and _SATISFACTION_NEGATION_RE.search(clean):
-        has_sat = False
+    has_acc, has_sty = bool(_ACCURACY_PUSHBACK_RE.search(clean)), bool(_STYLE_REWORK_RE.search(clean))
+    has_sat = bool(_EXPLICIT_SATISFACTION_RE.search(clean)) and not bool(_SATISFACTION_NEGATION_RE.search(clean))
+    raw_signal = "accuracy_pushback" if has_acc else ("style_rework" if has_sty else ("explicit_satisfaction" if has_sat else "neutral"))
 
-    if has_acc:
-        raw_signal = "accuracy_pushback"
-    elif has_sty:
-        raw_signal = "style_rework"
-    elif has_sat:
-        raw_signal = "explicit_satisfaction"
-    else:
-        raw_signal = "neutral"
+    has_meta = bool(_META_DISCUSSION_RE.search(clean))
+    has_third_party = bool(_THIRD_PARTY_HYPOTHETICAL_RE.search(clean))
+    has_imperative = bool(_IMPERATIVE_REWORK_RE.search(clean)) and not re.search(r"[？?嗎咩]\s*$", clean)
+    has_direct = has_imperative or (bool(_DIRECT_CRITICISM_RE.search(clean)) and not has_third_party)
 
-    if raw_signal != "neutral" and _META_DISCUSSION_RE.search(clean) and not _DIRECT_CRITICISM_RE.search(clean):
+    if raw_signal != "neutral" and has_meta and not has_direct:
         return {
-            "signal": "neutral",
-            "effective_signal": "neutral",
-            "candidate_signal": raw_signal,
-            "confidence": "low",
-            "meta_framed": True,
-            "clean_text": clean,
-            "is_auto_retrospect": False,
+            "signal": "neutral", "effective_signal": "neutral", "candidate_signal": raw_signal,
+            "confidence": "low", "meta_framed": True, "clean_text": clean, "is_auto_retrospect": False,
         }
-
     return {
-        "signal": raw_signal,
-        "effective_signal": raw_signal,
-        "candidate_signal": raw_signal,
-        "confidence": "high",
-        "meta_framed": False,
-        "clean_text": clean,
-        "is_auto_retrospect": False,
+        "signal": raw_signal, "effective_signal": raw_signal, "candidate_signal": raw_signal,
+        "confidence": "high", "meta_framed": False, "clean_text": clean, "is_auto_retrospect": False,
     }
 
 

@@ -1,4 +1,4 @@
-"""Retrospect Orchestrator, Guard Synthesis (C5), Merge Diffs & Proposal Telemetry (R6) for muse-rsi-loop v1.2.0."""
+"""Retrospect Orchestrator, Guard Synthesis (C5), Merge Diffs & Proposal Telemetry (R6) for muse-rsi-loop v1.2.1."""
 
 from __future__ import annotations
 
@@ -42,6 +42,9 @@ _DEFAULT_CLEAN_FIXTURES: Tuple[str, str] = (
     "已完成研究報告，各項數據皆已附註官方來源機構與查核日期。",
     "本份簡報重點摘要已核對一手公開資料，未包含未經核實之臆測數字。",
 )
+REJECTION_COOLDOWN_DAYS = 14
+REOPEN_EVIDENCE_DELTA = 2
+REOPEN_UNUSED_DAYS_DELTA = 30
 
 
 def proposals_path() -> Path:
@@ -361,6 +364,31 @@ def _pick_negative_fixtures(card: Dict[str, Any], clean_eps: Sequence[Dict[str, 
     return fixtures[:3]
 
 
+def _compute_failed_recall(payload: Dict[str, Any], failed_eps: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    trig_rx = str(payload.get("trigger_regex") or "")
+    unless_rx = str(payload.get("unless_regex") or "")
+    alert_rx = str(payload.get("alert_regex") or "")
+    matched_cnt = 0
+    if failed_eps and trig_rx:
+        try:
+            trig_re = re.compile(trig_rx, re.I)
+            unless_re = re.compile(unless_rx, re.I) if unless_rx else None
+            alert_re = re.compile(alert_rx, re.I) if alert_rx else None
+            for ep in failed_eps:
+                reply = str(ep.get("reply") or "")
+                if not trig_re.search(reply):
+                    continue
+                if unless_re is not None and unless_re.search(reply):
+                    continue
+                if alert_re is not None and not (alert_re.search(str(ep.get("tool_outputs") or "")) or alert_re.search(reply)):
+                    continue
+                matched_cnt += 1
+        except re.error:
+            matched_cnt = 0
+    total_failed = len(failed_eps)
+    return {"matched": matched_cnt, "total": total_failed, "rate": round(matched_cnt / total_failed, 4) if total_failed > 0 else 0.0}
+
+
 def synthesize_guard_proposal(card: Dict[str, Any], episodes: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Synthesize a human-approvable CheckRule draft with cross-episode phrase ranking & positive recall gate."""
     import _guards as G
@@ -405,16 +433,9 @@ def synthesize_guard_proposal(card: Dict[str, Any], episodes: Sequence[Dict[str,
     }
 
     replay_report = dict(G.validate_and_replay_guard(draft_rule, extra_episodes=list(episodes or ())))
-    matched_cnt = 0
-    if failed_eps and trigger_regex:
-        try:
-            trig_re = re.compile(trigger_regex, re.I)
-            matched_cnt = sum(1 for e in failed_eps if trig_re.search(str(e.get("reply") or "")))
-        except re.error:
-            matched_cnt = 0
-    total_failed = len(failed_eps)
-    recall_rate = round(matched_cnt / total_failed, 4) if total_failed > 0 else 0.0
-    replay_report["failed_recall"] = {"matched": matched_cnt, "total": total_failed, "rate": recall_rate}
+    fr = _compute_failed_recall(draft_rule, failed_eps)
+    replay_report["failed_recall"] = fr
+    matched_cnt, total_failed, recall_rate = fr["matched"], fr["total"], fr["rate"]
 
     recall_ok = bool(failed_eps) and matched_cnt >= min(2, total_failed) and recall_rate >= 0.5
     ready = bool(replay_report.get("ok")) and recall_ok
@@ -472,88 +493,106 @@ def _build_merge_proposal(ca: Dict[str, Any], cb: Dict[str, Any], pair_ids: Tupl
     }
 
 
+def _current_proposal_evidence(
+    ptype: str, source_card_ids: Sequence[str], card_map: Dict[str, Dict[str, Any]], now_dt: Any,
+) -> int:
+    if ptype == "guard_draft":
+        c = card_map.get(source_card_ids[0]) if source_card_ids else None
+        return (int(c.get("evidence_count") or 0) + int((c.get("stats") or {}).get("recurred_despite_injection") or 0)) if c else 0
+    if ptype == "merge_cards":
+        return sum(int((card_map.get(cid) or {}).get("evidence_count") or 1) for cid in source_card_ids if cid in card_map)
+    if ptype == "retire_card":
+        c = card_map.get(source_card_ids[0]) if source_card_ids else None
+        ref_dt = C.parse_iso(str(c.get("last_triggered_at") or "")) if c else None
+        return max(0, (now_dt - ref_dt).days) if ref_dt is not None else 0
+    return 0
+
+
+def _should_block_or_reopen(
+    ptype: str, sids: Tuple[str, ...], proposals: Sequence[Dict[str, Any]], current_evidence: int, now_dt: Any,
+) -> Tuple[bool, Optional[Dict[str, Any]], int]:
+    matching = [p for p in proposals if str(p.get("type") or "") == ptype and tuple(sorted(str(x) for x in (p.get("source_card_ids") or []))) == sids]
+    if any(p.get("status") in ("pending", "approved") for p in matching): return True, None, 0
+    rejected_list = [p for p in matching if p.get("status") == "rejected"]
+    if not rejected_list: return False, None, 0
+    _rej_dt = lambda p: C.parse_iso(str(p.get("decided_at") or p.get("rejected_at") or p.get("created_at") or ""))
+    latest = max(rejected_list, key=lambda p: dt.timestamp() if (dt := _rej_dt(p)) is not None else 0.0)
+    if (latest_dt := _rej_dt(latest)) is None: return True, None, 0
+    age_days = (now_dt - latest_dt).total_seconds() / 86400.0
+    req_delta = REOPEN_UNUSED_DAYS_DELTA if ptype == "retire_card" else REOPEN_EVIDENCE_DELTA
+    if age_days >= REJECTION_COOLDOWN_DAYS and (current_evidence - int(latest.get("evidence_at_decision") or 0)) >= req_delta:
+        return False, latest, len(rejected_list)
+    return True, None, 0
+
+
+def _stamp_reopen(prop: Dict[str, Any], latest_rej: Optional[Dict[str, Any]], rej_count: int, current_evidence: int) -> None:
+    if latest_rej is None: return
+    prop.update({
+        "id": f"{prop['id']}-r{rej_count + 1}", "reopened_from": str(latest_rej.get("id") or ""),
+        "reopen_count": rej_count, "evidence_delta_since_rejection": current_evidence - int(latest_rej.get("evidence_at_decision") or 0),
+    })
+
+
 def run_retrospect(*, auto: bool = False, cwd: str = "") -> Dict[str, Any]:
-    import _guards as G
-    import _retrospect as R
-    import _store as S
+    import _guards as G, _retrospect as R, _store as S
 
-    C.ensure_engine_bootstrapped()
-    C.restore_from_snapshot_if_needed(cwd)
-    S.ensure_seeded(cwd)
-    G.load_rules(cwd)
-
-    expired_probation_ids = S.retire_expired_probation_cards(cwd)
-    settled = settle_pending_episodes(cwd)
+    C.ensure_engine_bootstrapped(); C.restore_from_snapshot_if_needed(cwd); S.ensure_seeded(cwd); G.load_rules(cwd)
+    expired_probation_ids, settled = S.retire_expired_probation_cards(cwd), settle_pending_episodes(cwd)
 
     with C.file_lock():
-        cards = S.list_cards(payload_cwd=cwd)
-        rules = G.load_rules(cwd)
-        episodes = R.load_episodes(cwd)
-        proposals = load_proposals(cwd)
-
-        existing_keys: Set[Tuple[str, Tuple[str, ...]]] = {
-            (str(p.get("type") or ""), tuple(sorted(str(x) for x in (p.get("source_card_ids") or []))))
-            for p in proposals
-        }
+        cards, rules, episodes, proposals = S.list_cards(payload_cwd=cwd), G.load_rules(cwd), R.load_episodes(cwd), load_proposals(cwd)
+        now_dt, new_proposals = C.now_utc(), 0
+        card_map = {str(c.get("id") or ""): c for c in cards if isinstance(c, dict)}
         active_rule_cards = {str(r.get("source_card_id") or "") for r in rules if r.get("status") == "active" and r.get("source_card_id")}
-        new_proposals = 0
 
         # 1. guard_draft for escalated or repeated FACT/TOPIC cards (PREF excluded)
         for c in cards:
             if c.get("status") not in ("active", "auto_probation") or c.get("dimension") not in ("FACT", "TOPIC") or c.get("non_guardable"):
                 continue
-            if not (c.get("needs_escalation") or int(c.get("evidence_count") or 1) >= 2):
+            if not (c.get("needs_escalation") or int(c.get("evidence_count") or 1) >= 2) or (cid := str(c.get("id") or "")) in active_rule_cards:
                 continue
-            cid = str(c.get("id") or "")
-            if cid in active_rule_cards or ("guard_draft", (cid,)) in existing_keys:
-                continue
-            prop = synthesize_guard_proposal(c, episodes)
-            if prop.get("ok"):
-                proposals.append(prop)
-                existing_keys.add(("guard_draft", (cid,)))
-                new_proposals += 1
+            cur_ev = _current_proposal_evidence("guard_draft", (cid,), card_map, now_dt)
+            blocked, latest_rej, rej_count = _should_block_or_reopen("guard_draft", (cid,), proposals, cur_ev, now_dt)
+            if not blocked and (prop := synthesize_guard_proposal(c, episodes)).get("ok"):
+                _stamp_reopen(prop, latest_rej, rej_count, cur_ev)
+                proposals.append(prop); new_proposals += 1
 
         # 2. merge_cards for similar same-dimension cards (similarity >= 0.35)
         eligible_merge = [c for c in cards if c.get("status") in ("active", "auto_probation")]
-        for i in range(len(eligible_merge)):
-            for j in range(i + 1, len(eligible_merge)):
-                ca, cb = eligible_merge[i], eligible_merge[j]
-                if ca.get("dimension") != cb.get("dimension"):
-                    continue
+        for i, ca in enumerate(eligible_merge):
+            for cb in eligible_merge[i + 1:]:
+                if ca.get("dimension") != cb.get("dimension"): continue
                 pair_ids = tuple(sorted([str(ca["id"]), str(cb["id"])]))
-                if ("merge_cards", pair_ids) in existing_keys:
-                    continue
-                if S.compute_card_similarity(ca, cb) >= 0.35:
-                    proposals.append(_build_merge_proposal(ca, cb, pair_ids))
-                    existing_keys.add(("merge_cards", pair_ids))
-                    new_proposals += 1
+                cur_ev = _current_proposal_evidence("merge_cards", pair_ids, card_map, now_dt)
+                blocked, latest_rej, rej_count = _should_block_or_reopen("merge_cards", pair_ids, proposals, cur_ev, now_dt)
+                if not blocked and S.compute_card_similarity(ca, cb) >= 0.35:
+                    mprop = _build_merge_proposal(ca, cb, pair_ids)
+                    _stamp_reopen(mprop, latest_rej, rej_count, cur_ev)
+                    proposals.append(mprop); new_proposals += 1
 
         # 3. retire_card for active non-seed cards unused > 90 days
-        now_dt = C.now_utc()
         for c in cards:
             if c.get("status") != "active" or c.get("is_seed") or c.get("id") in S.SEED_CARD_IDS or c.get("source") == "seed":
                 continue
             st_c = c.get("stats") or {}
-            if int(st_c.get("injected_count") or 0) > 0 and int(st_c.get("prevented_or_passed") or 0) > 0:
-                continue
+            if int(st_c.get("injected_count") or 0) > 0 and int(st_c.get("prevented_or_passed") or 0) > 0: continue
             ref_dt = C.parse_iso(str(c.get("last_triggered_at") or ""))
-            if ref_dt is None or (unused_days := (now_dt - ref_dt).days) <= 90:
-                continue
+            if ref_dt is None or (unused_days := (now_dt - ref_dt).days) <= 90: continue
             cid = str(c.get("id") or "")
-            if ("retire_card", (cid,)) in existing_keys:
-                continue
-            proposals.append({
-                "id": f"prop-retire-{C.short_hash(cid)}", "type": "retire_card", "status": "pending",
-                "created_at": C.now_iso(), "source_card_ids": [cid], "ready_to_approve": True,
-                "replay_report": {"unused_days": unused_days},
-                "payload": {"card_id": cid, "title": str(c.get("title") or "")},
-            })
-            existing_keys.add(("retire_card", (cid,)))
-            new_proposals += 1
+            blocked, latest_rej, rej_count = _should_block_or_reopen("retire_card", (cid,), proposals, unused_days, now_dt)
+            if not blocked:
+                rprop = {
+                    "id": f"prop-retire-{C.short_hash(cid)}", "type": "retire_card", "status": "pending",
+                    "created_at": C.now_iso(), "source_card_ids": [cid], "ready_to_approve": True,
+                    "replay_report": {"unused_days": unused_days}, "payload": {"card_id": cid, "title": str(c.get("title") or "")},
+                }
+                _stamp_reopen(rprop, latest_rej, rej_count, unused_days)
+                proposals.append(rprop); new_proposals += 1
 
         save_proposals(proposals)
         st = R.load_state(cwd)
         R.prune_expired_sessions(st)
+        if R.expire_stale_pending_confirmations(st, episodes) > 0: R.save_episodes(episodes)
         st["last_retrospect_at"], st["last_retrospect_auto"] = C.now_iso(), bool(auto)
         R.save_state(st)
 
@@ -589,38 +628,7 @@ def list_proposals(cwd: str = "", status: str = "") -> List[Dict[str, Any]]:
 
 
 def compute_proposal_metrics(proposals: Sequence[Dict[str, Any]], state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    plist = [p for p in (proposals or ()) if isinstance(p, dict)]
-    pending = sum(1 for p in plist if p.get("status") == "pending")
-    approved = sum(1 for p in plist if p.get("status") == "approved")
-    rejected = sum(1 for p in plist if p.get("status") == "rejected")
-    decided = approved + rejected
-    rejection_reasons = [
-        {
-            "proposal_id": str(p.get("id") or ""), "type": str(p.get("type") or ""),
-            "reason": str(p.get("rejected_reason") or ""),
-            "decided_at": str(p.get("decided_at") or p.get("rejected_at") or ""),
-        }
-        for p in plist if p.get("status") == "rejected" and str(p.get("rejected_reason") or "").strip()
-    ]
-    raw_rm = state.get("rule_metrics") if isinstance(state, dict) and isinstance(state.get("rule_metrics"), dict) else {}
-    rule_metrics: Dict[str, Any] = {}
-    tot_trig = tot_over = 0
-    for rid, m in raw_rm.items():
-        if not isinstance(m, dict):
-            continue
-        tr, ov = int(m.get("triggered_blocks") or 0), int(m.get("overturned_blocks") or 0)
-        tot_trig += tr
-        tot_over += ov
-        cp = dict(m)
-        cp.update({"triggered_blocks": tr, "overturned_blocks": ov, "false_block_rate": round(ov / max(tr, ov, 1), 4) if (tr or ov) else 0.0})
-        rule_metrics[str(rid)] = cp
-
-    return {
-        "total_generated": len(plist), "pending": pending, "approved": approved, "rejected": rejected,
-        "approval_rate": round(approved / decided, 4) if decided > 0 else 0.0,
-        "rejection_reasons": rejection_reasons, "rule_metrics": rule_metrics,
-        "activated_rule_false_block_rate": round(tot_over / max(tot_trig, tot_over, 1), 4) if (tot_trig or tot_over) else 0.0,
-    }
+    return C.compute_proposal_metrics(proposals, state)
 
 
 def proposals_report(cwd: str = "", status: str = "") -> Dict[str, Any]:
@@ -667,9 +675,19 @@ def approve_proposal(
                 if clean_nf:
                     payload["negative_fixtures"] = clean_nf
 
+            regex_overridden = bool(trigger_regex or unless_regex or alert_regex)
             episodes = R.load_episodes(cwd)
             verdict = dict(G.validate_and_replay_guard(payload, extra_episodes=episodes))
-            if isinstance(target.get("replay_report"), dict) and "failed_recall" in target["replay_report"]:
+            if regex_overridden:
+                src_cid = str(payload.get("source_card_id") or ((target.get("source_card_ids") or [""])[0]))
+                src_card = next((c for c in S.list_cards(payload_cwd=cwd) if str(c.get("id") or "") == src_cid), None)
+                if src_card is not None:
+                    failed_eps = _collect_card_failed_episodes(src_card, episodes)
+                else:
+                    samp_ids = {str(x) for x in (target.get("sample_failed_episode_ids") or []) if x}
+                    failed_eps = [e for e in episodes if str(e.get("episode_id") or "") in samp_ids]
+                verdict["failed_recall"] = _compute_failed_recall(payload, failed_eps)
+            elif isinstance(target.get("replay_report"), dict) and "failed_recall" in target["replay_report"]:
                 verdict["failed_recall"] = target["replay_report"]["failed_recall"]
             target["replay_report"], target["ready_to_approve"] = verdict, bool(verdict.get("ok"))
             if not verdict.get("ok"):
@@ -684,17 +702,7 @@ def approve_proposal(
 
             if rid := str(add_res.get("rule_id") or payload.get("id") or ""):
                 st = R.load_state(cwd)
-                rm = st.setdefault("rule_metrics", {})
-                if not isinstance(rm, dict):
-                    rm = {}
-                    st["rule_metrics"] = rm
-                entry = rm.setdefault(rid, {"triggered_blocks": 0, "overturned_blocks": 0})
-                tr, ov = int(entry.get("triggered_blocks") or 0), int(entry.get("overturned_blocks") or 0)
-                entry.update({
-                    "triggered_blocks": tr, "overturned_blocks": ov,
-                    "false_block_rate": round(ov / max(1, tr), 4) if (tr or ov) else 0.0,
-                    "activated_at": now_str, "proposal_id": prop_id,
-                })
+                C.update_rule_metric_entry(st, rid, activated_at=now_str, proposal_id=prop_id)
                 R.save_state(st)
 
         elif ptype == "merge_cards":
@@ -741,6 +749,8 @@ def approve_proposal(
 
 
 def reject_proposal(prop_id: str, cwd: str = "", *, reason: str = "") -> Dict[str, Any]:
+    import _store as S
+
     C.ensure_engine_bootstrapped()
     C.restore_from_snapshot_if_needed(cwd)
 
@@ -752,9 +762,17 @@ def reject_proposal(prop_id: str, cwd: str = "", *, reason: str = "") -> Dict[st
         if target.get("status") != "pending":
             return {"ok": False, "error": f"Proposal {prop_id} is already {target.get('status')}"}
         now_str = C.now_iso()
+        db = S.load_db(cwd)
+        card_map = {str(c.get("id") or ""): c for c in (db.get("cards") or []) if isinstance(c, dict)}
+        ptype = str(target.get("type") or "")
+        sids = [str(x) for x in (target.get("source_card_ids") or []) if str(x)]
+        ev_snap = _current_proposal_evidence(ptype, sids, card_map, C.now_utc())
+        if ptype == "retire_card" and ev_snap == 0:
+            ev_snap = int((target.get("replay_report") or {}).get("unused_days") or 0)
         target.update({
             "status": "rejected", "rejected_at": now_str, "decided_at": now_str,
             "rejected_reason": C.redact_secrets(str(reason or "").strip())[:240],
+            "evidence_at_decision": ev_snap,
         })
         save_proposals(proposals)
 
@@ -775,24 +793,7 @@ def record_false_block(rule_id: str, cwd: str = "", *, note: str = "") -> Dict[s
 
     with C.file_lock():
         st = R.load_state(cwd)
-        rm = st.setdefault("rule_metrics", {})
-        if not isinstance(rm, dict):
-            rm = {}
-            st["rule_metrics"] = rm
-        entry = rm.get(rid)
-        if not isinstance(entry, dict):
-            entry = {"triggered_blocks": 0, "overturned_blocks": 0}
-            rm[rid] = entry
-
-        now_str = C.now_iso()
-        entry["triggered_blocks"] = int(entry.get("triggered_blocks") or 0)
-        entry["overturned_blocks"] = int(entry.get("overturned_blocks") or 0) + 1
-        entry["false_block_rate"] = round(entry["overturned_blocks"] / max(entry["triggered_blocks"], entry["overturned_blocks"], 1), 4)
-        entry["last_overturned_at"] = now_str
-        if clean_note := C.redact_secrets(str(note or "").strip())[:240]:
-            notes = list(entry.get("false_block_notes") or [])
-            notes.append({"note": clean_note, "at": now_str})
-            entry["false_block_notes"] = notes[-5:]
+        entry = C.update_rule_metric_entry(st, rid, add_overturned=1, note=note)
         R.save_state(st)
 
     C.sync_snapshot(cwd)
